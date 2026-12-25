@@ -891,7 +891,7 @@
       </div>
 
       <div class="check-list">
-        <label><input type="checkbox" id="f-push-gh"> Push real spec/code branches &amp; open PRs on GitHub</label>
+        <label><input type="checkbox" id="f-push-gh" checked> Create &amp; auto-merge real GitHub PRs (RFC in <code>spec-repo</code>, <code>.kiro/specs</code> &amp; code PRs per repo)</label>
         <label><input type="checkbox" id="f-schema" checked> Includes DB schema migration (Tier-2 Aurora Fast Clone)</label>
         <label><input type="checkbox" id="f-build-fail"> Simulate build failure once (Phase F &rarr; E loop)</label>
         <label><input type="checkbox" id="f-test-fail"> Simulate test failure once (Phase H &rarr; E loop)</label>
@@ -1094,7 +1094,7 @@
       }
       banner.hidden = false;
 
-      const sig = `${st.workflowId}:${st.pendingGate}:${(st.repos || []).join(',')}:${(st.pendingRepos || []).join(',')}:${st.pendingGateDetail}`;
+      const sig = `${st.workflowId}:${st.pendingGate}:${(st.repos || []).join(',')}:${(st.pendingRepos || []).join(',')}:${st.rfcPrUrl || ''}:${Object.keys(st.phases?.C?.artifacts?.repos || {}).length}:${Object.keys(st.prs || {}).length}:${st.pendingGateDetail}`;
       if (sig === lastGateSignature) return;
       lastGateSignature = sig;
 
@@ -1120,6 +1120,9 @@
               </div>
             `).join('')}</div>`
           : '';
+        if (bArt.realGitHubPr && bArt.rfcPrUrl) {
+          headerAction = `<a href="${bArt.rfcPrUrl}" target="_blank" rel="noopener" class="btn">Open RFC PR #${bArt.rfcPrNumber || ''} on spec-repo &#8599;</a>`;
+        }
         bodyHtml = `
           ${sourceNote}
           ${impactRows}
@@ -1129,24 +1132,32 @@
           </div>
           <div class="gate-actions">
             <input type="text" id="gate-feedback" class="input-text" style="flex:1 1 240px;" placeholder="Optional feedback if requesting RFC changes">
-            <button type="button" class="btn btn-success" onclick="approveRfcG1()">Approve RFC (G1)</button>
+            <button type="button" class="btn btn-success" onclick="approveRfcG1()">Approve &amp; Merge RFC (G1)</button>
             <button type="button" class="btn btn-danger-outline" onclick="sendGate('rfcDecision', { approved: false, reviewer: 'chief-architect@platform.dev', feedback: document.getElementById('gate-feedback').value || 'Add p99 SLA and SNS zero-draining EARS rule' })">Request Changes</button>
           </div>
         `;
       } else if (st.pendingGate === 'G2') {
+        const cRepos = (st.phases && st.phases.C && st.phases.C.artifacts && st.phases.C.artifacts.repos) ? st.phases.C.artifacts.repos : {};
         if (st.pendingRepos.length > 1) {
-          headerAction = `<button type="button" class="btn btn-primary" onclick="approveAllRepos('specDecision', ${JSON.stringify(st.pendingRepos).replace(/"/g, '&quot;')})">Approve All (${st.pendingRepos.length})</button>`;
+          headerAction = `<button type="button" class="btn btn-primary" onclick="approveAllRepos('specDecision', ${JSON.stringify(st.pendingRepos).replace(/"/g, '&quot;')})">Approve &amp; Merge All (${st.pendingRepos.length})</button>`;
         }
-        bodyHtml = `<div class="gate-repo-list">${st.pendingRepos.map((repo) => `
+        bodyHtml = `<div class="gate-repo-list">${st.pendingRepos.map((repo) => {
+          const rInfo = cRepos[repo];
+          const prLink = rInfo && rInfo.realGitHubPr && rInfo.specPrUrl
+            ? `<a href="${rInfo.specPrUrl}" target="_blank" rel="noopener" class="btn" style="block-size:28px;">Spec PR #${rInfo.specPrNumber || ''} &#8599;</a>`
+            : '';
+          return `
           <div class="gate-repo-row">
-            <div><span class="mono" style="font-weight:600;">${repo}</span> <span style="font-size:12px;color:var(--ink-secondary);margin-left:6px;">SME / CODEOWNERS spec review pending</span></div>
+            <div><span class="mono" style="font-weight:600;">${repo}</span> <span style="font-size:12px;color:var(--ink-secondary);margin-left:6px;">SME / CODEOWNERS <code>.kiro/specs</code> PR review pending</span></div>
             <div style="display:flex;gap:6px;">
+              ${prLink}
               <button type="button" class="btn" style="block-size:28px;" onclick="focusRepoSpec('${repo}')">Review Spec</button>
-              <button type="button" class="btn btn-success" style="block-size:28px;" onclick="sendGate('specDecision', { repo: '${repo}', approved: true, reviewer: 'codeowner-${repo}@platform.dev' })">Approve</button>
+              <button type="button" class="btn btn-success" style="block-size:28px;" onclick="sendGate('specDecision', { repo: '${repo}', approved: true, reviewer: 'codeowner-${repo}@platform.dev' })">Approve &amp; Merge</button>
               <button type="button" class="btn btn-danger-outline" style="block-size:28px;" onclick="sendGate('specDecision', { repo: '${repo}', approved: false, reviewer: 'codeowner-${repo}@platform.dev', feedback: 'Clarify error contract and idempotency rules in design.md' })">Request Changes</button>
             </div>
           </div>
-        `).join('')}</div>`;
+        `;
+        }).join('')}</div>`;
       } else if (st.pendingGate === 'G3') {
         bodyHtml = `<div class="gate-actions">
           <input type="text" id="gate-feedback" class="input-text" style="flex:1 1 240px;" placeholder="Optional QA note if sending back to Phase E">
@@ -1155,17 +1166,24 @@
         </div>`;
       } else if (st.pendingGate === 'G4') {
         if (st.pendingRepos.length > 1) {
-          headerAction = `<button type="button" class="btn btn-primary" onclick="approveAllRepos('prDecision', ${JSON.stringify(st.pendingRepos).replace(/"/g, '&quot;')})">Approve All PRs (${st.pendingRepos.length})</button>`;
+          headerAction = `<button type="button" class="btn btn-primary" onclick="approveAllRepos('prDecision', ${JSON.stringify(st.pendingRepos).replace(/"/g, '&quot;')})">Approve &amp; Merge All PRs (${st.pendingRepos.length})</button>`;
         }
-        bodyHtml = `<div class="gate-repo-list">${st.pendingRepos.map((repo) => `
+        bodyHtml = `<div class="gate-repo-list">${st.pendingRepos.map((repo) => {
+          const prInfo = st.prs && st.prs[repo];
+          const prLink = prInfo && prInfo.realGitHubPr && prInfo.url
+            ? `<a href="${prInfo.url}" target="_blank" rel="noopener" class="btn" style="block-size:28px;">Code PR #${prInfo.prNumber} &#8599;</a>`
+            : '';
+          return `
           <div class="gate-repo-row">
             <div><span class="mono" style="font-weight:600;">${repo}</span> <span style="font-size:12px;color:var(--ink-secondary);margin-left:6px;">AI review passed &middot; CODEOWNERS approval pending</span></div>
             <div style="display:flex;gap:6px;">
+              ${prLink}
               <button type="button" class="btn btn-success" style="block-size:28px;" onclick="sendGate('prDecision', { repo: '${repo}', approved: true, reviewer: 'codeowner-${repo}@platform.dev' })">Approve PR</button>
               <button type="button" class="btn btn-danger-outline" style="block-size:28px;" onclick="sendGate('prDecision', { repo: '${repo}', approved: false, reviewer: 'codeowner-${repo}@platform.dev', feedback: 'Refactor retry handler and re-run F->G->H' })">Request Changes</button>
             </div>
           </div>
-        `).join('')}</div>`;
+        `;
+        }).join('')}</div>`;
       }
 
       banner.innerHTML = `
@@ -1255,7 +1273,12 @@
       let repoPillBarHtml = '';
 
       if (typeof art.rfcMarkdown === 'string') {
-        blocks.push({ label: `RFC Draft (${art.agentBackend || st.agent})`, text: art.rfcMarkdown });
+        blocks.push({
+          label: `RFC Draft (${art.agentBackend || st.agent})${art.rfcMerge && art.rfcMerge.realGitHubMerge ? ` · Merged to spec-repo (${art.rfcMerge.mergeSha || 'main'})` : ''}`,
+          text: art.rfcMarkdown,
+          url: art.realGitHubPr ? art.rfcPrUrl : null,
+          urlLabel: art.rfcMerge && art.rfcMerge.realGitHubMerge ? `RFC PR #${art.rfcPrNumber || ''} (Merged)` : `Open RFC PR #${art.rfcPrNumber || ''} on spec-repo`,
+        });
       }
       if (art.repos && typeof art.repos === 'object') {
         const repoNames = Object.keys(art.repos);
@@ -1288,10 +1311,10 @@
               isPendingG2,
               approvedBy: val.approvedBy,
               revisions: val.revisions || 1,
-              label: `${repoName} — Detailed Repo Spec (v${val.revisions || 1})`,
+              label: `${repoName} — Detailed .kiro/specs (v${val.revisions || 1})${val.specMerged && val.specMergeSha ? ` · Merged (${val.specMergeSha})` : ''}`,
               text: val.specMarkdown,
               url: val.realGitHubPr ? val.specPrUrl : (val.repoUrl || `https://github.com/${st.githubOrg || 'ajanardhanan'}/${repoName}`),
-              urlLabel: val.realGitHubPr ? 'Open Spec PR' : 'Open Repo on GitHub',
+              urlLabel: val.realGitHubPr ? (val.specMerged ? `Spec PR #${val.specPrNumber || ''} (Merged)` : `Open Spec PR #${val.specPrNumber || ''}`) : 'Open Repo on GitHub',
             });
           }
           if (val && typeof val.generatedCode === 'string') {

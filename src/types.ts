@@ -96,6 +96,8 @@ export interface EpicLifecycleState {
   drydockUrl?: string;
   registeredWithDryDock?: boolean;
   rfcVersion: number;
+  rfcPrUrl?: string;
+  rfcMerged?: boolean;
   buildAttempt: number;
   testAttempt: number;
   phases: Record<PhaseKey, PhaseRecord>;
@@ -131,8 +133,12 @@ export interface RepoWorkflowResult {
   skillsLoaded?: string[];
   addressedFeedback?: string | null;
   requirementsIds: string[];
+  specPrNumber: number;
   specPrUrl: string;
+  specBranch: string;
   realGitHubPr?: boolean;
+  specMerged?: boolean;
+  specMergeSha?: string;
   specMarkdown: string;
   agentBackend: string;
   jiraSubTaskKey: string;

@@ -3,6 +3,7 @@ import type { EpicIntakeInput } from './types';
 import { extractEpicHighlights, runKiroAgentTask } from './kiro-agent';
 import {
   discoverGitHubOrgContext,
+  mergePullRequest,
   openOrUpdatePullRequest,
   pushFilesToBranch,
   type DiscoveredGitHubRepo,
@@ -267,13 +268,100 @@ export async function validateRfc(params: { rfcId: string; repos: string[] }) {
   };
 }
 
-export async function openRfcReview(params: { rfcId: string; epicKey: string; githubOrg?: string }) {
-  await sleep(Math.round(STEP_DELAY * 0.5));
-  const org = params.githubOrg ?? 'ajanardhanan';
+export async function openRfcReview(params: {
+  rfcId: string;
+  epicKey: string;
+  title?: string;
+  rfcMarkdown?: string;
+  version?: number;
+  githubOrg?: string;
+  pushToGitHub?: boolean;
+}) {
+  await sleep(Math.round(STEP_DELAY * 0.4));
+  const org = params.githubOrg ?? process.env.GITHUB_ORG ?? 'ajanardhanan';
+  const slug = params.epicKey.toLowerCase().replace(/[^a-z0-9-]/g, '-');
+  const filePath = `governance/rfcs/RFC-${params.epicKey}.md`;
+  const rfcBranch = `rfc/${slug}`;
+  let rfcPrNumber = 40 + Math.abs(params.epicKey.split('').reduce((a, c) => a + c.charCodeAt(0), 0) % 500);
+  let rfcPrUrl = `https://github.com/${org}/spec-repo/pull/${rfcPrNumber}`;
+  let realGitHubPr = false;
+  let githubNote: string | undefined;
+
+  if (params.pushToGitHub && params.rfcMarkdown) {
+    const pushRes = await pushFilesToBranch({
+      owner: org,
+      repo: 'spec-repo',
+      branch: rfcBranch,
+      commitMessage: `rfc(${params.epicKey}): ${params.rfcId} — ${params.title ?? params.epicKey}`,
+      files: [{ path: filePath, content: params.rfcMarkdown }],
+    });
+    if (pushRes.pushed) {
+      const prRes = await openOrUpdatePullRequest({
+        owner: org,
+        repo: 'spec-repo',
+        headBranch: rfcBranch,
+        title: `[RFC] ${params.epicKey}: ${params.title ?? params.rfcId} (v${params.version ?? 1})`,
+        body: `Cross-repo RFC generated during **Phase B** for **${params.epicKey}**.\n\n- **File:** \`${filePath}\`\n- **Gate:** Awaiting Architect sign-off (**Gate G1**) to auto-merge into \`main\`.\n\n---\n\n${params.rfcMarkdown}`,
+      });
+      rfcPrNumber = prRes.prNumber;
+      rfcPrUrl = prRes.prUrl;
+      realGitHubPr = prRes.created;
+      githubNote = prRes.note;
+    } else {
+      githubNote = pushRes.note;
+    }
+  }
+
   return {
-    rfcPrUrl: `https://github.com/${org}/spec-repo/pull/${Math.floor(40 + Math.random() * 50)}`,
-    governancePath: `${org}/spec-repo/governance/rfcs/${params.rfcId}.md`,
+    rfcPrNumber,
+    rfcPrUrl,
+    rfcBranch,
+    realGitHubPr,
+    githubNote,
+    governancePath: `${org}/spec-repo/${filePath}`,
     jiraStatus: 'In RFC Review (Gate G1)',
+  };
+}
+
+export async function mergeRfcPr(params: {
+  epicKey: string;
+  rfcId: string;
+  rfcPrNumber: number;
+  rfcBranch: string;
+  reviewer: string;
+  confirmedRepos: string[];
+  githubOrg?: string;
+  pushToGitHub?: boolean;
+  realGitHubPr?: boolean;
+}) {
+  const org = params.githubOrg ?? process.env.GITHUB_ORG ?? 'ajanardhanan';
+  if (params.pushToGitHub && params.realGitHubPr && params.rfcPrNumber) {
+    const res = await mergePullRequest({
+      owner: org,
+      repo: 'spec-repo',
+      prNumber: params.rfcPrNumber,
+      commitTitle: `[RFC] Merge ${params.rfcId} (${params.epicKey})`,
+      commitMessage: `Gate G1 approved by ${params.reviewer}. Confirmed repos: ${params.confirmedRepos.join(', ')}`,
+      deleteBranch: params.rfcBranch,
+    });
+    return {
+      merged: res.merged,
+      realGitHubMerge: res.merged,
+      mergeSha: res.sha ?? null,
+      prNumber: params.rfcPrNumber,
+      prUrl: res.prUrl,
+      branchDeleted: res.branchDeleted ?? false,
+      note: res.note ?? null,
+    };
+  }
+  return {
+    merged: true,
+    realGitHubMerge: false,
+    mergeSha: null,
+    prNumber: params.rfcPrNumber,
+    prUrl: `https://github.com/${org}/spec-repo/pull/${params.rfcPrNumber}`,
+    branchDeleted: false,
+    note: 'Simulated merge (pushToGitHub disabled)',
   };
 }
 
@@ -454,8 +542,43 @@ export async function draftRepoSpec(params: {
     fallbackText: fallbackSpec,
   });
 
-  const specBranch = `spec/${params.epicKey.toLowerCase()}-${params.repo}`;
-  let specPrUrl = `https://github.com/${org}/${params.repo}/pull/${100 + params.revision * 7}`;
+  const epicSlug = params.epicKey.toLowerCase().replace(/[^a-z0-9-]/g, '-');
+  const kiroDir = `.kiro/specs/${epicSlug}`;
+  const requirementsMd = [
+    `# Requirements — ${params.epicKey}: ${params.title}`,
+    `> Repository: \`${org}/${params.repo}\` | RFC: \`${params.rfcId}\` | Revision: v${params.revision}`,
+    params.feedback ? `\n> **CODEOWNERS Feedback Addressed (v${params.revision}):** ${params.feedback}\n` : '',
+    `## EARS Acceptance Criteria`,
+    `- **${reqIds[0]}**: WHEN \`${params.repo}\` handles a request/event for "${params.title}", it SHALL enforce: ${highlights[0] ?? 'all epic domain rules defined in ' + params.rfcId}.`,
+    `- **${reqIds[1]}**: IF inbound traffic or SNS events carry \`sandbox-id\`, THEN \`${params.repo}\` SHALL isolate state across ${repoMeta?.dataStores.join(', ') || 'DynamoDB'} and propagate \`baggage: sandbox-id\` downstream.`,
+    `- **${reqIds[2]}**: WHEN duplicate requests or SQS redeliveries arrive, \`${params.repo}\` SHALL remain strictly idempotent without side-effect duplication.`,
+    `- **${reqIds[3]}**: WHILE operating under sandbox load, \`${params.repo}\` SHALL keep p99 latency <= 120ms and zero baseline data/queue pollution.`,
+  ].filter(Boolean).join('\n');
+
+  const designMd = [
+    `# Design — ${params.epicKey}: ${params.title}`,
+    `> Repository: \`${org}/${params.repo}\` | SME: ${bp.ownerSquad} | Domain: ${repoMeta?.domain ?? 'library-platform'} (${repoMeta?.kind ?? 'service'})`,
+    `\n## Interfaces & Events`,
+    ...bp.interfaces.map((line) => `- ${line}`),
+    `\n## Technical & DryDock Isolation Contract`,
+    ...bp.contractDetails.map((line) => `- ${line}`),
+    `\n## Target Files`,
+    ...bp.filesToTouch.map((line) => `- \`${line}\``),
+  ].join('\n');
+
+  const tasksMd = [
+    `# Tasks — ${params.epicKey}: ${params.title}`,
+    `> Repository: \`${org}/${params.repo}\` | Linked RFC: \`${params.rfcId}\``,
+    `\n## Implementation & Verification Checklist`,
+    `- [ ] Implement business rules & contract updates for ${reqIds.join(', ')}`,
+    `- [ ] Add unit + consumer-driven contract tests covering happy path, error codes, and idempotency`,
+    `- [ ] Verify DryDock sandbox isolation (W3C baggage / SNS filter policy / data prefixing)`,
+    `- [ ] Run verification suite: ${bp.verifyCommands.map((c) => `\`${c}\``).join(' · ')}`,
+  ].join('\n');
+
+  const specBranch = `spec/${epicSlug}`;
+  let specPrNumber = 100 + params.revision * 7;
+  let specPrUrl = `https://github.com/${org}/${params.repo}/pull/${specPrNumber}`;
   let realGitHubPr = false;
   let githubNote: string | undefined;
 
@@ -464,9 +587,11 @@ export async function draftRepoSpec(params: {
       owner: org,
       repo: params.repo,
       branch: specBranch,
-      commitMessage: `docs(${params.epicKey}): ${params.agent} repo spec rev ${params.revision}`,
+      commitMessage: `docs(${params.epicKey}): ${params.agent} .kiro/specs (${params.repo} rev ${params.revision})`,
       files: [
-        { path: `specs/${params.epicKey.toLowerCase()}/spec.md`, content: agentRes.text },
+        { path: `${kiroDir}/requirements.md`, content: requirementsMd },
+        { path: `${kiroDir}/design.md`, content: designMd },
+        { path: `${kiroDir}/tasks.md`, content: tasksMd },
       ],
     });
     if (pushRes.pushed) {
@@ -474,9 +599,10 @@ export async function draftRepoSpec(params: {
         owner: org,
         repo: params.repo,
         headBranch: specBranch,
-        title: `[${params.epicKey}] Repo Spec (${params.agent} · Gate G2)`,
-        body: `Automated Kiro-style repo specification for **${params.epicKey}: ${params.title}**.\n\n${agentRes.text}`,
+        title: `[${params.epicKey}] Kiro Specs (${kiroDir}) — Gate G2`,
+        body: `Per-repo Kiro specifications for **${params.epicKey}: ${params.title}**.\n\n- **Files:** \`${kiroDir}/requirements.md\`, \`${kiroDir}/design.md\`, \`${kiroDir}/tasks.md\`\n- **Gate:** Awaiting repo SME / CODEOWNERS sign-off (**Gate G2**) to auto-merge into \`main\`.\n\n---\n\n${agentRes.text}`,
       });
+      specPrNumber = prRes.prNumber;
       specPrUrl = prRes.prUrl;
       realGitHubPr = prRes.created;
       githubNote = prRes.note;
@@ -493,14 +619,57 @@ export async function draftRepoSpec(params: {
     dataStores: repoMeta?.dataStores ?? [],
     skillsLoaded: repoMeta?.skillsLoaded ?? [],
     revision: params.revision,
-    files: [`.kiro/specs/${params.epicKey.toLowerCase()}/requirements.md`, 'design.md', 'tasks.md'],
+    files: [`${kiroDir}/requirements.md`, `${kiroDir}/design.md`, `${kiroDir}/tasks.md`],
     requirementsIds: reqIds,
     specMarkdown: agentRes.text,
     agentBackend: agentRes.backend,
+    specPrNumber,
     specPrUrl,
+    specBranch,
     realGitHubPr,
     githubNote,
     addressedFeedback: params.feedback ?? null,
+  };
+}
+
+export async function mergeRepoSpecPr(params: {
+  epicKey: string;
+  repo: string;
+  specPrNumber: number;
+  specBranch: string;
+  reviewer: string;
+  githubOrg?: string;
+  pushToGitHub?: boolean;
+  realGitHubPr?: boolean;
+}) {
+  const org = params.githubOrg ?? process.env.GITHUB_ORG ?? 'ajanardhanan';
+  if (params.pushToGitHub && params.realGitHubPr && params.specPrNumber) {
+    const res = await mergePullRequest({
+      owner: org,
+      repo: params.repo,
+      prNumber: params.specPrNumber,
+      commitTitle: `docs(${params.epicKey}): Merge .kiro/specs/${params.epicKey.toLowerCase()}`,
+      commitMessage: `Gate G2 approved by ${params.reviewer}`,
+      deleteBranch: params.specBranch,
+    });
+    return {
+      merged: res.merged,
+      realGitHubMerge: res.merged,
+      mergeSha: res.sha ?? null,
+      prNumber: params.specPrNumber,
+      prUrl: res.prUrl,
+      branchDeleted: res.branchDeleted ?? false,
+      note: res.note ?? null,
+    };
+  }
+  return {
+    merged: true,
+    realGitHubMerge: false,
+    mergeSha: null,
+    prNumber: params.specPrNumber,
+    prUrl: `https://github.com/${org}/${params.repo}/pull/${params.specPrNumber}`,
+    branchDeleted: false,
+    note: 'Simulated merge (pushToGitHub disabled)',
   };
 }
 
@@ -738,16 +907,23 @@ export function execute${params.epicKey.replace(/[^A-Za-z0-9]/g, '')}(req: ${par
   let githubNote: string | undefined;
 
   if (params.pushToGitHub) {
+    const testCode = `// Automated unit test generated by ${params.agent} for ${params.epicKey} (${params.repo})
+import assert from 'node:assert/strict';
+import { execute${params.epicKey.replace(/[^A-Za-z0-9]/g, '')} } from '../../src/epics/${slug}-handler';
+
+assert.throws(() => execute${params.epicKey.replace(/[^A-Za-z0-9]/g, '')}({ correlationId: '', payload: {} }));
+const res = execute${params.epicKey.replace(/[^A-Za-z0-9]/g, '')}({ correlationId: 'corr-1', sandboxId: '${slug}', payload: {} });
+assert.equal(res.ok, true);
+assert.equal(res.propagatedHeaders.baggage, 'sandbox-id=${slug}');
+`;
     const pushRes = await pushFilesToBranch({
       owner: org,
       repo: params.repo,
       branch,
       commitMessage: `feat(${params.epicKey}): ${params.agent} implementation (attempt #${params.attempt})`,
       files: [
-        {
-          path: `src/epics/${slug}-handler.ts`,
-          content: agentRes.text,
-        },
+        { path: `src/epics/${slug}-handler.ts`, content: agentRes.text },
+        { path: `tests/epics/${slug}-handler.test.ts`, content: testCode },
       ],
     });
     pushedToGitHub = pushRes.pushed;
@@ -972,16 +1148,72 @@ export async function openPullRequestAndAiReview(params: {
 }
 
 // =============================================================================
-// PHASE J: MERGE TO MAIN IN DEPENDENCY ORDER
+// PHASE J: MERGE TO MAIN IN DEPENDENCY ORDER (REAL GITHUB SQUASH MERGE)
 // =============================================================================
-export async function mergePrInOrder(params: { epicKey: string; repos: string[]; prNumbers: Record<string, number> }) {
+export async function mergePrInOrder(params: {
+  epicKey: string;
+  repos: string[];
+  prNumbers: Record<string, number>;
+  branches?: Record<string, string>;
+  realGitHubPrs?: Record<string, boolean>;
+  githubOrg?: string;
+  pushToGitHub?: boolean;
+}) {
+  const org = params.githubOrg ?? process.env.GITHUB_ORG ?? 'ajanardhanan';
   const mergedOrder: string[] = [];
+  const mergeResults: Array<{
+    repo: string;
+    prNumber: number;
+    prUrl: string;
+    merged: boolean;
+    realGitHubMerge: boolean;
+    mergeSha: string | null;
+    note: string | null;
+  }> = [];
+
   for (const repo of params.repos) {
-    Context.current().heartbeat({ merging: repo, prNumber: params.prNumbers[repo] });
-    await sleep(Math.round(STEP_DELAY * 0.4));
-    mergedOrder.push(`${repo}#${params.prNumbers[repo]}`);
+    const prNumber = params.prNumbers[repo];
+    Context.current().heartbeat({ merging: repo, prNumber });
+    if (params.pushToGitHub && params.realGitHubPrs?.[repo] && prNumber) {
+      const m = await mergePullRequest({
+        owner: org,
+        repo,
+        prNumber,
+        commitTitle: `feat(${params.epicKey}): Merge ${repo} PR #${prNumber}`,
+        commitMessage: `Gate G4 approved & merged in dependency order by SDD Lifecycle Orchestrator`,
+        deleteBranch: params.branches?.[repo],
+      });
+      mergeResults.push({
+        repo,
+        prNumber,
+        prUrl: m.prUrl,
+        merged: m.merged,
+        realGitHubMerge: m.merged,
+        mergeSha: m.sha ?? null,
+        note: m.note ?? null,
+      });
+    } else {
+      await sleep(Math.round(STEP_DELAY * 0.4));
+      mergeResults.push({
+        repo,
+        prNumber,
+        prUrl: `https://github.com/${org}/${repo}/pull/${prNumber}`,
+        merged: true,
+        realGitHubMerge: false,
+        mergeSha: null,
+        note: 'Simulated merge (pushToGitHub disabled)',
+      });
+    }
+    mergedOrder.push(`${repo}#${prNumber}`);
   }
-  return { mergedOrder, specsMarkedImplemented: true, argoIntegrationRollout: 'Triggered' };
+  const realGitHubMergesCount = mergeResults.filter((r) => r.realGitHubMerge).length;
+  return {
+    mergedOrder,
+    mergeResults,
+    realGitHubMergesCount,
+    specsMarkedImplemented: true,
+    argoIntegrationRollout: 'Triggered',
+  };
 }
 
 // =============================================================================

@@ -30,6 +30,16 @@ export interface GitHubPrResult {
   note?: string;
 }
 
+export interface GitHubMergeResult {
+  merged: boolean;
+  repoFullName: string;
+  prNumber: number;
+  prUrl: string;
+  sha?: string;
+  branchDeleted?: boolean;
+  note?: string;
+}
+
 export interface DiscoveredGitHubRepo {
   repo: string;
   fullName: string;
@@ -361,13 +371,14 @@ export async function pushFilesToBranch(params: {
   // 4. Upsert each file onto the branch
   let latestSha = baseSha;
   for (const file of params.files) {
+    const encodedPath = file.path.split('/').map(encodeURIComponent).join('/');
     const existingFile = await ghApi<{ sha?: string }>(
       token,
-      `/repos/${repoFullName}/contents/${file.path}?ref=${encodeURIComponent(params.branch)}`
+      `/repos/${repoFullName}/contents/${encodedPath}?ref=${encodeURIComponent(params.branch)}`
     );
     const putRes = await ghApi<{ commit?: { sha: string } }>(
       token,
-      `/repos/${repoFullName}/contents/${file.path}`,
+      `/repos/${repoFullName}/contents/${encodedPath}`,
       {
         method: 'PUT',
         body: JSON.stringify({
@@ -430,6 +441,11 @@ export async function openOrUpdatePullRequest(params: {
   if (listRes.ok && Array.isArray(listRes.data) && listRes.data.length > 0) {
     prNumber = listRes.data[0].number;
     prUrl = listRes.data[0].html_url;
+    // Keep PR title and body fresh on revision loops (G1 / G2 / G4)
+    await ghApi(token, `/repos/${repoFullName}/pulls/${prNumber}`, {
+      method: 'PATCH',
+      body: JSON.stringify({ title: params.title, body: params.body }),
+    });
   } else {
     const createRes = await ghApi<{ number?: number; html_url?: string }>(token, `/repos/${repoFullName}/pulls`, {
       method: 'POST',
@@ -461,4 +477,97 @@ export async function openOrUpdatePullRequest(params: {
   }
 
   return { created: true, repoFullName, prNumber, prUrl };
+}
+
+/**
+ * Merges a GitHub Pull Request via squash merge (with brief retry for GitHub mergeability check)
+ * and optionally cleans up the head branch.
+ */
+export async function mergePullRequest(params: {
+  owner: string;
+  repo: string;
+  prNumber: number;
+  commitTitle: string;
+  commitMessage?: string;
+  deleteBranch?: string;
+}): Promise<GitHubMergeResult> {
+  const repoFullName = `${params.owner}/${params.repo}`;
+  const prUrl = `https://github.com/${repoFullName}/pull/${params.prNumber}`;
+  const token = resolveGitHubToken();
+
+  if (!token) {
+    return { merged: false, repoFullName, prNumber: params.prNumber, prUrl, note: 'GITHUB_TOKEN not configured' };
+  }
+
+  let lastStatus = 0;
+  let lastMessage = '';
+
+  for (let attempt = 1; attempt <= 4; attempt++) {
+    const mergeRes = await ghApi<{ merged?: boolean; sha?: string; message?: string }>(
+      token,
+      `/repos/${repoFullName}/pulls/${params.prNumber}/merge`,
+      {
+        method: 'PUT',
+        body: JSON.stringify({
+          merge_method: 'squash',
+          commit_title: params.commitTitle,
+          commit_message: params.commitMessage ?? '',
+        }),
+      }
+    );
+
+    if (mergeRes.ok && mergeRes.data.merged) {
+      let branchDeleted = false;
+      if (params.deleteBranch) {
+        const delRes = await ghApi(
+          token,
+          `/repos/${repoFullName}/git/refs/heads/${encodeURIComponent(params.deleteBranch)}`,
+          { method: 'DELETE' }
+        );
+        branchDeleted = delRes.ok;
+      }
+      return {
+        merged: true,
+        repoFullName,
+        prNumber: params.prNumber,
+        prUrl,
+        sha: mergeRes.data.sha?.slice(0, 8),
+        branchDeleted,
+      };
+    }
+
+    lastStatus = mergeRes.status;
+    lastMessage = String(mergeRes.data?.message ?? '');
+
+    // Check if PR was already merged idempotently
+    const checkRes = await ghApi<{ merged?: boolean; merge_commit_sha?: string }>(
+      token,
+      `/repos/${repoFullName}/pulls/${params.prNumber}`
+    );
+    if (checkRes.ok && checkRes.data.merged) {
+      return {
+        merged: true,
+        repoFullName,
+        prNumber: params.prNumber,
+        prUrl,
+        sha: checkRes.data.merge_commit_sha?.slice(0, 8),
+        note: 'Already merged',
+      };
+    }
+
+    // Retry briefly if GitHub is still computing mergeability (HTTP 405 / 409)
+    if (attempt < 4 && (mergeRes.status === 405 || mergeRes.status === 409)) {
+      await new Promise((r) => setTimeout(r, 1500));
+      continue;
+    }
+    break;
+  }
+
+  return {
+    merged: false,
+    repoFullName,
+    prNumber: params.prNumber,
+    prUrl,
+    note: `GitHub merge failed (HTTP ${lastStatus}): ${lastMessage}`,
+  };
 }

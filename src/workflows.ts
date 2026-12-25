@@ -140,7 +140,9 @@ export async function RepoWorkflow(input: RepoWorkflowInput): Promise<RepoWorkfl
         skillsLoaded: spec.skillsLoaded,
         addressedFeedback: spec.addressedFeedback,
         requirementsIds: spec.requirementsIds,
+        specPrNumber: spec.specPrNumber,
         specPrUrl: spec.specPrUrl,
+        specBranch: spec.specBranch,
         realGitHubPr: spec.realGitHubPr,
         specMarkdown: spec.specMarkdown,
         agentBackend: spec.agentBackend,
@@ -399,8 +401,17 @@ export async function EpicLifecycleWorkflow(initialInput: EpicIntakeInput): Prom
     state.repos = Array.isArray(input.repos) && input.repos.length > 0 ? [...input.repos] : draft.discoveredRepos;
 
     await acts.validateRfc({ rfcId, repos: state.repos });
-    const review = await acts.openRfcReview({ rfcId, epicKey: input.epicKey, githubOrg: state.githubOrg });
-    log('B', `${input.agent} (${draft.agentBackend})`, 'ACTIVITY', `Inspected ${draft.scannedRepos?.length ?? 0} live repos in github.com/${draft.githubOrg} (${draft.discoverySource}) & drafted ${rfcId} — discovered ${state.repos.length} impacted repo(s): ${state.repos.join(', ')}`);
+    const review = await acts.openRfcReview({
+      rfcId,
+      epicKey: input.epicKey,
+      title: input.title,
+      rfcMarkdown,
+      version: state.rfcVersion,
+      githubOrg: state.githubOrg,
+      pushToGitHub: state.pushToGitHub,
+    });
+    state.rfcPrUrl = review.rfcPrUrl;
+    log('B', `${input.agent} (${draft.agentBackend})`, 'ACTIVITY', `Inspected ${draft.scannedRepos?.length ?? 0} live repos in github.com/${draft.githubOrg} (${draft.discoverySource}) & drafted ${rfcId}${review.realGitHubPr ? ` [GitHub PR: ${review.rfcPrUrl}]` : ''} — discovered ${state.repos.length} impacted repo(s): ${state.repos.join(', ')}`);
 
     state.phases.B.artifacts = { ...draft, discoveredRepos: state.repos, ...review };
     waitGate('B', 'G1', `Approve ${rfcId} & RFC-discovered repos (${state.repos.join(', ')})`);
@@ -421,11 +432,24 @@ export async function EpicLifecycleWorkflow(initialInput: EpicIntakeInput): Prom
       if (Array.isArray(rfcDecision!.confirmedRepos) && rfcDecision!.confirmedRepos.length > 0) {
         state.repos = rfcDecision!.confirmedRepos.map((r) => r.trim()).filter(Boolean);
       }
-      log('B', rfcDecision!.reviewer, 'GATE_DECISION', `G1 APPROVED ${rfcId} with ${state.repos.length} confirmed repo(s): ${state.repos.join(', ')}`);
-      completePhase('B', `${rfcId} approved by ${rfcDecision!.reviewer} (${state.repos.length} repos: ${state.repos.join(', ')})`, {
+      const rfcMerge = await acts.mergeRfcPr({
+        epicKey: input.epicKey,
+        rfcId,
+        rfcPrNumber: review.rfcPrNumber,
+        rfcBranch: review.rfcBranch,
+        reviewer: rfcDecision!.reviewer,
+        confirmedRepos: state.repos,
+        githubOrg: state.githubOrg,
+        pushToGitHub: state.pushToGitHub,
+        realGitHubPr: review.realGitHubPr,
+      });
+      state.rfcMerged = rfcMerge.merged;
+      log('B', rfcDecision!.reviewer, 'GATE_DECISION', `G1 APPROVED ${rfcId}${rfcMerge.realGitHubMerge ? ` & MERGED spec-repo PR #${review.rfcPrNumber} (${rfcMerge.mergeSha})` : ''} with ${state.repos.length} confirmed repo(s): ${state.repos.join(', ')}`);
+      completePhase('B', `${rfcId} approved${rfcMerge.realGitHubMerge ? ' & merged to spec-repo' : ''} by ${rfcDecision!.reviewer} (${state.repos.length} repos: ${state.repos.join(', ')})`, {
         ...draft,
         confirmedRepos: state.repos,
         ...review,
+        rfcMerge,
       });
       break;
     }
@@ -490,11 +514,27 @@ export async function EpicLifecycleWorkflow(initialInput: EpicIntakeInput): Prom
         }
 
         if (dec.approved) {
+          const specMerge = await acts.mergeRepoSpecPr({
+            epicKey: input.epicKey,
+            repo,
+            specPrNumber: result.specPrNumber,
+            specBranch: result.specBranch,
+            reviewer: dec.reviewer,
+            githubOrg: state.githubOrg,
+            pushToGitHub: state.pushToGitHub,
+            realGitHubPr: result.realGitHubPr,
+          });
           pendingSpecRepos.delete(repo);
           state.pendingRepos = Array.from(pendingSpecRepos);
           upsertChildRef({ workflowId: childId, kind: 'RepoWorkflow', repo, status: 'COMPLETED' });
-          log('C', dec.reviewer, 'GATE_DECISION', `G2 APPROVED spec for ${repo} (${result.requirementsIds.join(', ')})`);
-          specArtifactsByRepo[repo] = { ...result, approvedBy: dec.reviewer, revisions: revision };
+          log('C', dec.reviewer, 'GATE_DECISION', `G2 APPROVED spec for ${repo}${specMerge.realGitHubMerge ? ` & MERGED .kiro/specs PR #${result.specPrNumber} (${specMerge.mergeSha})` : ''} (${result.requirementsIds.join(', ')})`);
+          specArtifactsByRepo[repo] = {
+            ...result,
+            approvedBy: dec.reviewer,
+            specMerged: specMerge.merged,
+            specMergeSha: specMerge.mergeSha ?? undefined,
+            revisions: revision,
+          };
           state.phases.C.artifacts = { repos: { ...specArtifactsByRepo } };
           syncSearchAttributes();
           break;
@@ -742,20 +782,28 @@ export async function EpicLifecycleWorkflow(initialInput: EpicIntakeInput): Prom
   }
 
   // ===========================================================================
-  // PHASE J · MERGE TO MAIN IN DEPENDENCY ORDER
+  // PHASE J · MERGE TO MAIN IN DEPENDENCY ORDER (REAL GITHUB SQUASH MERGE)
   // ===========================================================================
-  startPhase('J', 'Merging approved PRs in dependency order via GitHub merge queue');
+  startPhase('J', 'Merging approved code PRs in dependency order via GitHub API');
+  const realGitHubPrs: Record<string, boolean> = {};
+  for (const repo of targetRepos) {
+    realGitHubPrs[repo] = Boolean(state.prs[repo]?.realGitHubPr);
+  }
   const mergeRes = await acts.mergePrInOrder({
     epicKey: input.epicKey,
     repos: targetRepos,
     prNumbers: latestPrNumbers,
+    branches,
+    realGitHubPrs,
+    githubOrg: state.githubOrg,
+    pushToGitHub: state.pushToGitHub,
   });
   for (const repo of targetRepos) {
     if (state.prs[repo]) state.prs[repo].status = 'MERGED';
     closedPrs.set(repo, { repo, merged: true, closedBy: 'github-merge-queue' });
   }
-  log('J', 'GitHub Merge Queue', 'ACTIVITY', `Merged in order: ${mergeRes.mergedOrder.join(' -> ')}`);
-  completePhase('J', `Merged ${mergeRes.mergedOrder.length} PRs to main in dependency order`, mergeRes);
+  log('J', 'GitHub Merge Queue', 'ACTIVITY', `Merged in order${mergeRes.realGitHubMergesCount > 0 ? ` (${mergeRes.realGitHubMergesCount} real GitHub merges)` : ''}: ${mergeRes.mergedOrder.join(' -> ')}`);
+  completePhase('J', `Merged ${mergeRes.mergedOrder.length} PRs to main in dependency order${mergeRes.realGitHubMergesCount > 0 ? ' (Live on GitHub)' : ''}`, mergeRes);
 
   // ===========================================================================
   // PHASE K · CLEAN UP NEW NAMESPACE
