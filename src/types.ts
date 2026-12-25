@@ -93,6 +93,8 @@ export interface EpicLifecycleState {
   pendingRepos: string[];
   sandboxNamespace?: string;
   drydockSandboxId?: string;
+  drydockUrl?: string;
+  registeredWithDryDock?: boolean;
   rfcVersion: number;
   buildAttempt: number;
   testAttempt: number;
@@ -143,15 +145,21 @@ export interface SandboxWorkflowInput {
   owner: string;
   team: string;
   repos: string[];
+  githubOrg?: string;
   hasSchemaMigration: boolean;
 }
 
 export interface SandboxWorkflowResult {
   namespace: string;
   drydockSandboxId: string;
+  drydockUrl?: string;
   baggageHeader: string;
   estimatedHourlyCostUsd: number;
   registeredWithDryDock: boolean;
+  expiresAt?: string;
+  routingTable?: Record<string, string>;
+  snsFilterCount?: number;
+  dataIsolationActionsCount?: number;
 }
 
 export interface PrReviewWorkflowInput {

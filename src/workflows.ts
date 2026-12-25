@@ -178,15 +178,21 @@ export async function SandboxWorkflow(input: SandboxWorkflowInput): Promise<Sand
       owner: input.owner,
       team: input.team,
       repos: input.repos,
+      githubOrg: input.githubOrg,
       hasSchemaMigration: input.hasSchemaMigration,
     });
 
     return {
       namespace: ns.namespace,
       drydockSandboxId: reg.drydockSandboxId,
+      drydockUrl: reg.drydockUrl,
       baggageHeader: reg.baggageHeader,
       estimatedHourlyCostUsd: reg.estimatedHourlyCostUsd,
       registeredWithDryDock: reg.registeredWithDryDock,
+      expiresAt: reg.expiresAt,
+      routingTable: reg.routingTable,
+      snsFilterCount: reg.snsFilterCount,
+      dataIsolationActionsCount: reg.dataIsolationActionsCount,
     };
   } catch (err) {
     await acts.deleteNamespaceCompensation({
@@ -523,6 +529,7 @@ export async function EpicLifecycleWorkflow(initialInput: EpicIntakeInput): Prom
         owner: input.owner,
         team: input.team,
         repos: targetRepos,
+        githubOrg: state.githubOrg,
         hasSchemaMigration: Boolean(input.hasSchemaMigration),
       },
     ],
@@ -531,8 +538,10 @@ export async function EpicLifecycleWorkflow(initialInput: EpicIntakeInput): Prom
   upsertChildRef({ workflowId: sbChildId, kind: 'SandboxWorkflow', status: 'COMPLETED' });
   state.sandboxNamespace = sandbox.namespace;
   state.drydockSandboxId = sandbox.drydockSandboxId;
-  log('D', 'DryDock', 'ACTIVITY', `Namespace ${sandbox.namespace} active (${sandbox.baggageHeader}, $${sandbox.estimatedHourlyCostUsd}/hr)`);
-  completePhase('D', `Namespace ${sandbox.namespace} ready ($${sandbox.estimatedHourlyCostUsd}/hr)`, sandbox as unknown as Record<string, unknown>);
+  state.drydockUrl = sandbox.drydockUrl;
+  state.registeredWithDryDock = sandbox.registeredWithDryDock;
+  log('D', 'DryDock', 'ACTIVITY', `Namespace ${sandbox.namespace} active (${sandbox.baggageHeader}, $${sandbox.estimatedHourlyCostUsd}/hr · ${sandbox.registeredWithDryDock ? 'LIVE DryDock Control Plane' : 'fallback'})`);
+  completePhase('D', `Namespace ${sandbox.namespace} ready ($${sandbox.estimatedHourlyCostUsd}/hr · ${sandbox.registeredWithDryDock ? 'DryDock LIVE' : 'simulated'})`, sandbox as unknown as Record<string, unknown>);
 
   // ===========================================================================
   // PHASES E -> F -> G -> H -> I (WITH SELF-HEALING FEEDBACK LOOPS)
@@ -594,11 +603,12 @@ export async function EpicLifecycleWorkflow(initialInput: EpicIntakeInput): Prom
     const deploy = await acts.planAndDeploySandbox({
       epicKey: input.epicKey,
       namespace: sandbox.namespace,
+      drydockSandboxId: sandbox.drydockSandboxId,
       repos: targetRepos,
       images: build.images,
     });
-    log('G', 'Argo CD', 'ACTIVITY', `Namespace ${sandbox.namespace} ${deploy.argoSyncStatus}`);
-    completePhase('G', `Deployed & healthy in ${sandbox.namespace}`, deploy);
+    log('G', deploy.drydockLive ? 'DryDock (LIVE)' : 'Argo CD', 'ACTIVITY', `Namespace ${sandbox.namespace} ${deploy.argoSyncStatus}`);
+    completePhase('G', `Deployed & healthy in ${sandbox.namespace}${deploy.drydockLive ? ' (DryDock LIVE YAML + SNS Filters)' : ''}`, deploy);
 
     state.testAttempt += 1;
     startPhase('H', `Running smoke, EARS derived, contract, MCP acceptance & k6 load tests (attempt #${state.testAttempt})`);

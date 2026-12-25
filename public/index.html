@@ -726,6 +726,7 @@
 
     <div class="topbar-right">
       <span class="conn-status"><span class="dot dot-ok"></span>SDD WF Orchestrator connected</span>
+      <a id="drydock-ui-btn" href="#" target="_blank" rel="noopener" class="btn" hidden>DryDock Console &#8599;</a>
       <a id="temporal-ui-btn" href="/temporal-ui/" target="_blank" rel="noopener" class="btn">SDD WF Orchestrator UI &#8599;</a>
       <button type="button" class="btn btn-primary" id="open-start-btn">New Epic</button>
     </div>
@@ -959,6 +960,13 @@
       const data = await api('/api/epics');
       temporalUiBase = data.temporalUiUrl || temporalUiBase;
       document.getElementById('temporal-ui-btn').href = temporalUiBase.endsWith('/') ? temporalUiBase : `${temporalUiBase}/`;
+      const ddBtn = document.getElementById('drydock-ui-btn');
+      if (data.drydockUrl) {
+        ddBtn.href = data.drydockUrl;
+        ddBtn.hidden = false;
+      } else {
+        ddBtn.hidden = true;
+      }
       const epics = data.epics || [];
       document.getElementById('epic-count').textContent = String(epics.length);
 
@@ -1026,7 +1034,7 @@
         ${st.epicFileName ? `<span><strong>Epic File</strong> <span class="mono">${st.epicFileName}</span></span>` : ''}
         <span><strong>Owner</strong> ${st.owner} (${st.team})</span>
         <span><strong>Repos</strong> <span class="mono">${st.repos && st.repos.length ? st.repos.join(', ') : 'Pending RFC discovery (Phase B)'}</span></span>
-        ${st.sandboxNamespace ? `<span><strong>Namespace</strong> <span class="mono">${st.sandboxNamespace}</span></span>` : ''}
+        ${st.sandboxNamespace ? `<span><strong>Namespace</strong> <span class="mono">${st.sandboxNamespace}</span>${st.registeredWithDryDock ? ` <span class="status-tag tag-ok">DryDock LIVE</span>` : ''}${st.drydockUrl && st.registeredWithDryDock ? ` <a href="${st.drydockUrl}" target="_blank" rel="noopener">Console &#8599;</a>` : ''}</span>` : ''}
       `;
       document.getElementById('det-events-count').textContent = `${data.historyLength} orchestrator events`;
       document.getElementById('det-temporal-link').href = data.temporalUiLink;
@@ -1295,6 +1303,30 @@
             });
           }
         }
+      }
+      if (typeof art.istioYaml === 'string' && art.istioYaml.trim()) {
+        blocks.push({
+          label: `DryDock LIVE — Istio VirtualService & DestinationRule YAML (${art.drydockSandboxId || ''})`,
+          text: art.istioYaml,
+          url: art.drydockConsoleUrl || null,
+          urlLabel: 'Open DryDock Console',
+        });
+      }
+      if (Array.isArray(art.snsFilters) && art.snsFilters.length) {
+        blocks.push({
+          label: `DryDock LIVE — AWS SNS Subscription Filter Policies (Zero Draining · ${art.snsFilters.length} worker${art.snsFilters.length > 1 ? 's' : ''})`,
+          text: JSON.stringify(art.snsFilters, null, 2),
+          url: art.drydockConsoleUrl || null,
+          urlLabel: 'Open DryDock Console',
+        });
+      }
+      if (Array.isArray(art.dataIsolationPlan) && art.dataIsolationPlan.length) {
+        blocks.push({
+          label: `DryDock LIVE — Tiered Data Isolation Plan (${art.dataIsolationPlan.length} store${art.dataIsolationPlan.length > 1 ? 's' : ''})`,
+          text: JSON.stringify(art.dataIsolationPlan, null, 2),
+          url: art.drydockConsoleUrl || null,
+          urlLabel: 'Open DryDock Console',
+        });
       }
       if (art.reviews && typeof art.reviews === 'object') {
         for (const [repoName, rev] of Object.entries(art.reviews)) {

@@ -559,16 +559,84 @@ export async function seedSandboxConfig(params: { namespace: string; repos: stri
   };
 }
 
+async function ensureServicesRegisteredInDryDock(org: string, repos: string[]): Promise<boolean> {
+  try {
+    const orgCtx = await discoverGitHubOrgContext(org);
+    const manifests = repos.map((repoName, idx) => {
+      const meta = orgCtx.repos.find((r) => r.repo === repoName);
+      const isWorker = meta ? meta.kind === 'async-worker' : /worker/i.test(repoName);
+      const engines: Array<{ engine: string; name: string; clusterId?: string; migrationPath?: string }> = [];
+      const stores = meta?.dataStores ?? [];
+
+      if (stores.includes('Aurora PostgreSQL')) {
+        engines.push({
+          engine: 'aurora-postgres',
+          name: `${repoName.replace(/-/g, '_')}_db`,
+          clusterId: 'library-aurora-pg',
+          migrationPath: 'migrations/',
+        });
+      }
+      if (stores.includes('Redis')) {
+        engines.push({ engine: 'redis', name: `${repoName}-cache` });
+      }
+      if (stores.includes('CockroachDB')) {
+        engines.push({ engine: 'cockroachdb', name: `${repoName.replace(/-/g, '_')}_ledger`, clusterId: 'library-crdb' });
+      }
+      if (stores.includes('DynamoDB') || engines.length === 0) {
+        engines.push({ engine: 'dynamodb', name: `${repoName.replace(/-/g, '_')}_table` });
+      }
+
+      const topicSlug = repoName.includes('fines')
+        ? 'library-fines-domain-events'
+        : repoName.includes('notifications')
+          ? 'library-notifications-domain-events'
+          : 'library-loans-domain-events';
+
+      return {
+        name: repoName,
+        repo: meta?.repoUrl ?? `https://github.com/${org}/${repoName}`,
+        domain: meta?.domain ?? 'library-platform',
+        kind: isWorker ? 'sns-sqs-worker' : 'http-api',
+        runtime: 'serverless',
+        k8sServiceHost: isWorker ? undefined : `${repoName}.baseline.svc.cluster.local`,
+        port: isWorker ? undefined : 4100 + idx,
+        dependsOn: meta?.dependsOn ?? [],
+        subscribesTopic: isWorker ? topicSlug : undefined,
+        baselineQueueName: isWorker ? `${repoName}-baseline-queue` : undefined,
+        publishesTopics: isWorker ? ['library-notifications-domain-events'] : [topicSlug],
+        dataStores: engines,
+        defaultInstanceClass: stores.includes('Aurora PostgreSQL') ? 'db.serverless' : undefined,
+      };
+    });
+
+    const regRes = await fetch(`${DRYDOCK_URL}/api/v1/services`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ services: manifests }),
+      signal: AbortSignal.timeout(4000),
+    });
+    return regRes.ok;
+  } catch {
+    return false;
+  }
+}
+
 export async function registerWithDryDock(params: {
   epicKey: string;
   namespace: string;
   owner: string;
   team: string;
   repos: string[];
+  githubOrg?: string;
   hasSchemaMigration: boolean;
 }) {
   const sandboxId = params.epicKey.toLowerCase().replace(/[^a-z0-9-]/g, '-');
+  const org = params.githubOrg ?? process.env.GITHUB_ORG ?? 'ajanardhanan';
   try {
+    // 1. Dynamically register the RFC-discovered repos into DryDock's service catalog
+    await ensureServicesRegisteredInDryDock(org, params.repos);
+
+    // 2. Create the live ephemeral sandbox in DryDock Control Plane
     const res = await fetch(`${DRYDOCK_URL}/api/v1/sandboxes`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -584,24 +652,30 @@ export async function registerWithDryDock(params: {
           requestedDbInstanceClass: 'db.serverless',
         })),
       }),
-      signal: AbortSignal.timeout(1500),
+      signal: AbortSignal.timeout(5000),
     });
     if (res.ok) {
       const json = (await res.json()) as any;
       return {
-        drydockSandboxId: json.sandbox.sandboxId,
-        baggageHeader: json.sandbox.baggageHeader,
-        estimatedHourlyCostUsd: json.guardrails.estimatedHourlyCostUsd,
+        drydockSandboxId: json.sandbox.sandboxId as string,
+        drydockUrl: DRYDOCK_URL,
+        baggageHeader: json.sandbox.baggageHeader as string,
+        estimatedHourlyCostUsd: Number(json.guardrails?.estimatedHourlyCostUsd ?? 0),
         registeredWithDryDock: true,
+        expiresAt: json.sandbox.expiresAt as string | undefined,
+        routingTable: json.sandbox.routingTable as Record<string, string> | undefined,
+        snsFilterCount: Array.isArray(json.sandbox.snsFilters) ? json.sandbox.snsFilters.length : 0,
+        dataIsolationActionsCount: Array.isArray(json.sandbox.dataIsolationPlan) ? json.sandbox.dataIsolationPlan.length : 0,
       };
     }
   } catch {
-    // Graceful fallback when local DryDock is not running
+    // Graceful fallback when DryDock Control Plane is not reachable
   }
 
   await sleep(Math.round(STEP_DELAY * 0.4));
   return {
     drydockSandboxId: sandboxId,
+    drydockUrl: DRYDOCK_URL,
     baggageHeader: `sandbox-id=${sandboxId}`,
     estimatedHourlyCostUsd: Number((params.repos.length * 0.035 + (params.hasSchemaMigration ? 0.14 : 0)).toFixed(3)),
     registeredWithDryDock: false,
@@ -739,12 +813,47 @@ export async function triggerBuildAndAwaitImages(params: {
 export async function planAndDeploySandbox(params: {
   epicKey: string;
   namespace: string;
+  drydockSandboxId?: string;
   repos: string[];
   images: Record<string, string>;
 }) {
+  const sandboxId = params.drydockSandboxId ?? params.epicKey.toLowerCase().replace(/[^a-z0-9-]/g, '-');
+  try {
+    const res = await fetch(`${DRYDOCK_URL}/api/v1/sandboxes/${encodeURIComponent(sandboxId)}`, {
+      signal: AbortSignal.timeout(4000),
+    });
+    if (res.ok) {
+      const json = (await res.json()) as any;
+      const sb = json.sandbox;
+      if (sb) {
+        return {
+          namespace: params.namespace,
+          drydockLive: true,
+          drydockConsoleUrl: DRYDOCK_URL,
+          drydockSandboxId: sb.sandboxId,
+          baggageHeader: sb.baggageHeader,
+          expiresAt: sb.expiresAt,
+          gitOpsBundleCommit: Math.random().toString(16).slice(2, 10),
+          argoSyncStatus: 'Synced / Healthy (DryDock Live Plan Applied)',
+          routingTable: sb.routingTable ?? {},
+          istioVirtualServicesApplied: Object.keys(sb.routingTable ?? {}).length,
+          istioYaml: sb.istioYaml ?? '',
+          snsFilterPoliciesActive: Array.isArray(sb.snsFilters) && sb.snsFilters.length > 0,
+          snsFilters: sb.snsFilters ?? [],
+          dataIsolationPlan: sb.dataIsolationPlan ?? [],
+        };
+      }
+    }
+  } catch {
+    // Graceful fallback if DryDock unreachable
+  }
+
   await sleep(STEP_DELAY);
   return {
     namespace: params.namespace,
+    drydockLive: false,
+    drydockConsoleUrl: DRYDOCK_URL,
+    drydockSandboxId: sandboxId,
     gitOpsBundleCommit: Math.random().toString(16).slice(2, 10),
     argoSyncStatus: 'Synced / Healthy',
     istioVirtualServicesApplied: params.repos.length,
@@ -885,16 +994,21 @@ export async function teardownAndCloseOut(params: {
   evidenceId: string;
 }) {
   await sleep(STEP_DELAY);
+  let drydockTeardownStatus: 'DESTROYED' | 'FALLBACK' = 'FALLBACK';
   try {
-    await fetch(`${DRYDOCK_URL}/api/v1/sandboxes/${encodeURIComponent(params.drydockSandboxId)}`, {
+    const delRes = await fetch(`${DRYDOCK_URL}/api/v1/sandboxes/${encodeURIComponent(params.drydockSandboxId)}`, {
       method: 'DELETE',
-      signal: AbortSignal.timeout(1500),
+      signal: AbortSignal.timeout(4000),
     });
+    if (delRes.ok) drydockTeardownStatus = 'DESTROYED';
   } catch {
-    // Ignore if local DryDock is not running
+    // Ignore if DryDock is not reachable
   }
   return {
     namespaceDeleted: params.namespace,
+    drydockSandboxId: params.drydockSandboxId,
+    drydockTeardownStatus,
+    drydockConsoleUrl: DRYDOCK_URL,
     leftoverResources: 0,
     evidenceArchivedId: `ARCH-${params.evidenceId}`,
     jiraEpicStatus: 'Done',

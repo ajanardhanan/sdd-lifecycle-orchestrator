@@ -153,7 +153,11 @@ async function main() {
             state,
           });
         }
-        return sendJson(res, 200, { temporalUiUrl: TEMPORAL_UI_URL, epics: items });
+        return sendJson(res, 200, {
+          temporalUiUrl: TEMPORAL_UI_URL,
+          drydockUrl: process.env.DRYDOCK_URL || null,
+          epics: items,
+        });
       }
 
       // Start EpicLifecycleWorkflow via idempotent signalWithStart (Phase A)
