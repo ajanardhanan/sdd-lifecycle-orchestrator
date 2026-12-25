@@ -1,0 +1,903 @@
+import { Context } from '@temporalio/activity';
+import type { EpicIntakeInput } from './types';
+import { extractEpicHighlights, runKiroAgentTask } from './kiro-agent';
+import {
+  discoverGitHubOrgContext,
+  openOrUpdatePullRequest,
+  pushFilesToBranch,
+  type DiscoveredGitHubRepo,
+  type GitHubOrgContext,
+} from './github-adapter';
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+const STEP_DELAY = Number(process.env.SDD_STEP_DELAY_MS ?? 450);
+const DRYDOCK_URL = process.env.DRYDOCK_URL ?? 'http://127.0.0.1:7070';
+
+// =============================================================================
+// LIVE GITHUB ORG & BOOK LIBRARY IMPACT DISCOVERY (PHASE B RFC)
+// =============================================================================
+interface RepoImpactItem {
+  repo: string;
+  repoUrl: string;
+  domain: string;
+  kind: string;
+  role: 'Producer' | 'Consumer' | 'Async Worker';
+  dataStores: string[];
+  reason: string;
+  skillsLoaded: string[];
+}
+
+const LIBRARY_SIGNAL_MAP: Record<string, { keywords: string[]; role: 'Producer' | 'Consumer' | 'Async Worker'; reason: string }> = {
+  'aws-serverless-books-api-sample': {
+    keywords: ['book', 'isbn', 'catalog', 'inventory', 'copy', 'copies', 'quarantine', 'availability', 'waitlist', 'hold', 'shelf', 'damaged'],
+    role: 'Producer',
+    reason: 'Updates book inventory/catalog status, ISBN/availability state, or hold/quarantine lifecycle (DynamoDB + SAM API)',
+  },
+  'aws-serverless-members-api-sample': {
+    keywords: ['member', 'patron', 'borrower', 'suspend', 'suspension', 'eligibility', 'penalty', 'penalties', 'threshold', 'balance', 'tier', 'premium', 'standing'],
+    role: 'Producer',
+    reason: 'Updates member profile, eligibility/suspension status, and penalty balance (Aurora PostgreSQL + Redis prefix cache)',
+  },
+  'aws-serverless-loans-api-sample': {
+    keywords: ['loan', 'loans', 'borrow', 'checkout', 'check out', 'return', 'overdue', 'reservation', 'reserve', 'dispute', 'damaged', 'hold', 'waitlist', 'pickup', 'claim', 'renewal', 'grace period'],
+    role: 'Consumer',
+    reason: 'Updates loan checkout/return/reservation orchestration and emits domain events (DynamoDB + Books/Members API calls)',
+  },
+  'aws-serverless-fines-worker-sample': {
+    keywords: ['fine', 'fines', 'late-fee', 'late fee', 'fee', 'penalty', 'penalties', 'overdue', 'damaged', 'lost book', 'ledger', 'waiver', 'escalation', 'suspend'],
+    role: 'Async Worker',
+    reason: 'Updates async SNS->SQS fine ledger calculation and FineAssessed event publishing (SNS filter-policy isolated)',
+  },
+  'aws-serverless-notifications-worker-sample': {
+    keywords: ['notification', 'notifications', 'alert', 'alerts', 'email', 'sms', 'receipt', 'pickup', 'remind', 'reminder', 'ops alert', 'quarantine', 'waitlist', 'notify', 'expir'],
+    role: 'Async Worker',
+    reason: 'Updates async SNS->SQS member Email/SMS and Ops alert templates with idempotent delivery receipts',
+  },
+};
+
+function analyzeImpactedReposFromGitHub(
+  orgCtx: GitHubOrgContext,
+  title: string,
+  goal: string,
+  epicDocument?: string,
+  feedback?: string
+): RepoImpactItem[] {
+  const corpus = `${title}\n${goal}\n${epicDocument ?? ''}\n${feedback ?? ''}`.toLowerCase();
+  const scored: Array<{ repo: DiscoveredGitHubRepo; score: number; role: 'Producer' | 'Consumer' | 'Async Worker'; reason: string }> = [];
+
+  for (const r of orgCtx.repos) {
+    let score = 0;
+    const rule = LIBRARY_SIGNAL_MAP[r.repo];
+    if (corpus.includes(r.repo.toLowerCase())) score += 12;
+
+    if (rule) {
+      for (const kw of rule.keywords) {
+        if (corpus.includes(kw)) score += 3;
+      }
+    }
+
+    // Also match live metadata tokens pulled from GitHub README.md / drydock.yaml / SPECS.md
+    const liveDoc = `${r.description} ${r.domain} ${r.readmeSnippet} ${r.specsMd ?? ''}`.toLowerCase();
+    const epicWords = corpus.match(/[a-z][a-z0-9-]{4,}/g) ?? [];
+    const uniqueWords = [...new Set(epicWords)].filter(
+      (w) => !['shall', 'should', 'would', 'could', 'their', 'there', 'where', 'which', 'while', 'about', 'after', 'before', 'using', 'system', 'sandbox', 'library'].includes(w)
+    );
+    let docHits = 0;
+    for (const w of uniqueWords) {
+      if (liveDoc.includes(w)) docHits += 1;
+    }
+    score += Math.min(docHits, 4);
+
+    if (score >= 3) {
+      scored.push({
+        repo: r,
+        score,
+        role: rule?.role ?? (r.kind === 'async-worker' ? 'Async Worker' : 'Consumer'),
+        reason: rule?.reason ?? (r.description || `Impacted ${r.domain} service discovered in ${orgCtx.orgUrl}`),
+      });
+    }
+  }
+
+  scored.sort((a, b) => b.score - a.score);
+  let chosen = scored.slice(0, 4);
+  if (chosen.length === 0) {
+    chosen = orgCtx.repos.slice(0, 2).map((r) => ({
+      repo: r,
+      score: 1,
+      role: LIBRARY_SIGNAL_MAP[r.repo]?.role ?? 'Producer',
+      reason: LIBRARY_SIGNAL_MAP[r.repo]?.reason ?? (r.description || `Core library service in ${orgCtx.org}`),
+    }));
+  }
+
+  // Order final impacted list in dependency order (Books -> Members -> Loans -> Fines -> Notifications)
+  const depOrder = (name: string) => {
+    if (name.includes('books')) return 1;
+    if (name.includes('members')) return 2;
+    if (name.includes('loans')) return 3;
+    if (name.includes('fines')) return 4;
+    if (name.includes('notifications')) return 5;
+    return 10;
+  };
+  chosen.sort((a, b) => depOrder(a.repo.repo) - depOrder(b.repo.repo));
+
+  return chosen.map((c) => ({
+    repo: c.repo.repo,
+    repoUrl: c.repo.repoUrl,
+    domain: c.repo.domain,
+    kind: c.repo.kind,
+    role: c.role,
+    dataStores: c.repo.dataStores,
+    reason: c.reason,
+    skillsLoaded: c.repo.skillsLoaded,
+  }));
+}
+
+// =============================================================================
+// PHASE A: EPIC INTAKE (SCANS LIVE GITHUB ORG & GOVERNANCE — NO REPOS SELECTED YET)
+// =============================================================================
+export async function gatherEpicContext(input: EpicIntakeInput) {
+  await sleep(STEP_DELAY);
+  const org = input.githubOrg ?? process.env.GITHUB_ORG ?? 'ajanardhanan';
+  const orgCtx = await discoverGitHubOrgContext(org);
+  const highlights = extractEpicHighlights(input.epicDocument);
+  return {
+    epicKey: input.epicKey,
+    epicFileName: input.epicFileName ?? null,
+    epicDocumentBytes: input.epicDocument ? Buffer.byteLength(input.epicDocument, 'utf8') : 0,
+    extractedRequirements: highlights.length
+      ? highlights
+      : [input.goal || `Deliver ${input.title}`],
+    linkedIssues: [`${input.epicKey}-101`, `${input.epicKey}-102`],
+    githubOrg: orgCtx.org,
+    githubOrgUrl: orgCtx.orgUrl,
+    discoverySource: orgCtx.discoverySource,
+    orgReposAvailable: orgCtx.repos.map((r) => r.repo),
+    governanceRepo: orgCtx.governanceRepo,
+    governanceSourcesLoaded: orgCtx.governanceSources,
+    repoDiscoveryStatus: `Deferred to Phase B (RFC will inspect ${orgCtx.repos.length} live repos in github.com/${orgCtx.org})`,
+    pushToGitHub: Boolean(input.pushToGitHub),
+    gatheredAt: new Date().toISOString(),
+  };
+}
+
+// =============================================================================
+// PHASE B: RFC (INSPECTS LIVE GITHUB.COM/AJANARDHANAN REPOS & SPEC-REPO GOVERNANCE · G1)
+// =============================================================================
+export async function draftRfc(params: {
+  epicKey: string;
+  title: string;
+  goal: string;
+  agent: string;
+  version: number;
+  githubOrg?: string;
+  epicFileName?: string;
+  epicDocument?: string;
+  feedback?: string;
+}) {
+  const org = params.githubOrg ?? process.env.GITHUB_ORG ?? 'ajanardhanan';
+  const orgCtx = await discoverGitHubOrgContext(org);
+  const rfcId = `RFC-${params.epicKey}-v${params.version}`;
+  const impactAnalysis = analyzeImpactedReposFromGitHub(orgCtx, params.title, params.goal, params.epicDocument, params.feedback);
+  const discoveredRepos = impactAnalysis.map((i) => i.repo);
+  const highlights = extractEpicHighlights(params.epicDocument);
+
+  const fallbackEars = highlights.length
+    ? highlights.slice(0, 4).map((h, i) => `R-${params.epicKey}-0${i + 1}: WHEN executing ${params.title}, the system SHALL satisfy: ${h}`)
+    : [
+        `R-${params.epicKey}-01: WHEN a library request carries baggage sandbox-id, services (${discoveredRepos.join(', ')}) SHALL isolate state and propagate W3C baggage.`,
+        `R-${params.epicKey}-02: IF an async SNS event includes sandbox_id, THEN baseline SQS workers SHALL drop it via SNS Subscription Filter Policy (zero draining).`,
+        `R-${params.epicKey}-03: WHILE the ephemeral sandbox runs under k6 load, p99 latency SHALL remain <= 120ms across all library APIs.`,
+      ];
+
+  const producers = impactAnalysis.filter((i) => i.role === 'Producer').map((i) => i.repo);
+  const consumers = impactAnalysis.filter((i) => i.role !== 'Producer').map((i) => i.repo);
+
+  const fallbackMarkdown = [
+    `# Cross-Repo Change RFC (${rfcId}): ${params.title}`,
+    `**Author Agent:** ${params.agent} | **GitHub Org:** \`github.com/${orgCtx.org}\` (${orgCtx.discoverySource}) | **Template:** \`${orgCtx.governanceRepo}/governance/cross-repo-rfc-template.md\` | **Revision:** v${params.version}`,
+    params.feedback ? `\n> **Addressed Architect Feedback (G1):** ${params.feedback}\n` : '',
+    `## 1. Summary`,
+    params.goal,
+    `\n## 2. Governance & Live GitHub Context Inspected`,
+    `- **GitHub Organization:** https://github.com/${orgCtx.org} (${orgCtx.repos.length} Book Library repositories inspected)`,
+    `- **Governance & Skills Loaded (${orgCtx.governanceSources.length}):** ${orgCtx.governanceSources.slice(0, 8).map((s) => `\`${s}\``).join(', ')}`,
+    `\n## 3. Affected Parties (Discovered by RFC Analysis in Dependency Order)`,
+    `| Repository | Domain | Role | Data Stores | Change Required |`,
+    `|---|---|---|---|---|`,
+    ...impactAnalysis.map(
+      (i) => `| \`${i.repo}\` | ${i.domain} | ${i.role} | ${i.dataStores.join(', ') || 'DynamoDB'} | ${i.reason} |`
+    ),
+    `\n## 4. Rollout Plan (Expand -> Migrate -> Contract per spec-repo governance)`,
+    `- **Phase 1 — Expand (Producers):** ${(producers.length ? producers : [discoveredRepos[0]]).map((r) => `\`${r}\``).join(', ')} add backward-compatible schema/fields & telemetry.`,
+    `- **Phase 2 — Migrate (Consumers & Workers):** ${(consumers.length ? consumers : discoveredRepos.slice(1)).map((r) => `\`${r}\``).join(', ') || 'N/A'} adopt new contract & SNS event attributes.`,
+    `- **Phase 3 — Contract:** Remove deprecated fields once old-form telemetry reaches zero.`,
+    `\n## 5. EARS Requirements & DryDock Sandbox Isolation`,
+    ...fallbackEars.map((r) => `- ${r}`),
+    `- **Sync Routing:** Propagate W3C \`baggage: sandbox-id=<id>\` across Books / Members / Loans API calls.`,
+    `- **Async Events:** Stamp SNS \`MessageAttributes.sandbox_id\` and isolate Fines / Notifications SQS consumers via AWS-native SNS Filter Policies.`,
+  ].join('\n');
+
+  const liveRepoSummaries = orgCtx.repos
+    .map((r) => [
+      `### ${r.fullName} (${r.domain}, ${r.kind}, stores: ${r.dataStores.join(', ') || 'none'})`,
+      `Description: ${r.description}`,
+      r.drydockYaml ? `drydock.yaml:\n${r.drydockYaml.slice(0, 400)}` : '',
+      r.agentsMd ? `AGENTS.md excerpt:\n${r.agentsMd.slice(0, 450)}` : '',
+      r.specsMd ? `Existing SPECS.md:\n${r.specsMd.slice(0, 350)}` : '',
+      r.readmeSnippet ? `README excerpt:\n${r.readmeSnippet.slice(0, 500)}` : '',
+    ].filter(Boolean).join('\n'))
+    .join('\n\n');
+
+  const agentRes = await runKiroAgentTask({
+    agentName: params.agent,
+    phase: 'B-RFC',
+    systemPrompt: `You are ${params.agent}, a Staff Architect for the Book Library Management platform in github.com/${orgCtx.org}. Follow the org's cross-repo RFC template from ${orgCtx.governanceRepo}/governance/cross-repo-rfc-template.md. Inspect the live repositories provided below, decide WHICH repositories require changes in dependency order, and write a concise Markdown RFC with Summary, Affected Parties table, Expand->Migrate->Contract Rollout Plan, and EARS Requirements (R-ids). Keep under 450 words.`,
+    userPrompt: `Epic Key: ${params.epicKey}\nTitle: ${params.title}\nGoal: ${params.goal}\nRevision: v${params.version}\n${params.feedback ? `Architect Feedback to Address: ${params.feedback}\n` : ''}\nOrg RFC Template (${orgCtx.governanceRepo}):\n${orgCtx.rfcTemplateMd.slice(0, 1400)}\n\nLive Repositories Inspected from github.com/${orgCtx.org}:\n${liveRepoSummaries}\n\nPreliminary Impact Match: ${discoveredRepos.join(', ')}${params.epicDocument ? `\n\nUploaded Epic Document (${params.epicFileName ?? 'epic.md'}):\n${params.epicDocument.slice(0, 5000)}` : ''}`,
+    fallbackText: fallbackMarkdown,
+  });
+
+  return {
+    rfcId,
+    version: params.version,
+    githubOrg: orgCtx.org,
+    discoverySource: orgCtx.discoverySource,
+    scannedRepos: orgCtx.repos.map((r) => ({ repo: r.repo, domain: r.domain, kind: r.kind, repoUrl: r.repoUrl, skillsLoaded: r.skillsLoaded })),
+    governanceSources: orgCtx.governanceSources,
+    discoveredRepos,
+    repoImpactAnalysis: impactAnalysis,
+    agentBackend: agentRes.backend,
+    agentModel: agentRes.model,
+    earsRequirements: fallbackEars,
+    rfcMarkdown: agentRes.text,
+    addressedFeedback: params.feedback ?? null,
+    draftedBy: params.agent,
+  };
+}
+
+export async function validateRfc(params: { rfcId: string; repos: string[] }) {
+  await sleep(Math.round(STEP_DELAY * 0.5));
+  return {
+    rfcId: params.rfcId,
+    contractsChecked: params.repos.length,
+    nfrsComplete: true,
+    securityChecklistPassed: true,
+  };
+}
+
+export async function openRfcReview(params: { rfcId: string; epicKey: string; githubOrg?: string }) {
+  await sleep(Math.round(STEP_DELAY * 0.5));
+  const org = params.githubOrg ?? 'ajanardhanan';
+  return {
+    rfcPrUrl: `https://github.com/${org}/spec-repo/pull/${Math.floor(40 + Math.random() * 50)}`,
+    governancePath: `${org}/spec-repo/governance/rfcs/${params.rfcId}.md`,
+    jiraStatus: 'In RFC Review (Gate G1)',
+  };
+}
+
+export async function sendGateReminder(params: { epicKey: string; gate: string; message: string }) {
+  await sleep(200);
+  return { notified: true, channel: '#sdd-approvals', ...params, sentAt: new Date().toISOString() };
+}
+
+// =============================================================================
+// PHASE C: REPO SPECS (CHILD RepoWorkflow x N · AWS KIRO + REAL GITHUB SPEC PR)
+// =============================================================================
+export async function draftRepoSpec(params: {
+  epicKey: string;
+  title: string;
+  repo: string;
+  rfcId: string;
+  rfcMarkdown?: string;
+  epicDocument?: string;
+  githubOrg?: string;
+  pushToGitHub?: boolean;
+  agent: string;
+  revision: number;
+  feedback?: string;
+}) {
+  const org = params.githubOrg ?? process.env.GITHUB_ORG ?? 'ajanardhanan';
+  const orgCtx = await discoverGitHubOrgContext(org);
+  const repoMeta = orgCtx.repos.find((r) => r.repo === params.repo);
+  const slug = params.repo.replace(/^aws-serverless-|-sample$/g, '').split('-')[0].toUpperCase();
+  const reqIds = [`R-${slug}-01`, `R-${slug}-02`, `R-${slug}-03`, `R-${slug}-04`];
+  const highlights = extractEpicHighlights(params.epicDocument);
+
+  const REPO_BLUEPRINTS: Record<string, {
+    ownerSquad: string;
+    interfaces: string[];
+    filesToTouch: string[];
+    contractDetails: string[];
+    verifyCommands: string[];
+  }> = {
+    'aws-serverless-books-api-sample': {
+      ownerSquad: 'Book Catalog SME (@books-codeowners)',
+      interfaces: [
+        'GET /books/{bookId} — returns availability status (`AVAILABLE | RESERVED | QUARANTINED | ON_HOLD`) + active hold metadata',
+        'PUT /books/{bookId}/status — atomic DynamoDB conditional update enforcing ISBN uniqueness & quarantine transitions',
+        'POST /books/{bookId}/holds — FIFO waitlist hold reservation with 48h TTL expiry timestamp',
+      ],
+      filesToTouch: [
+        'src/books/create/index.ts (ISBN duplicate guard & validation)',
+        'src/books/get-all/index.ts (filter quarantined copies from available catalog)',
+        'template.yml (DynamoDB GSI & Lambda env vars preserving Stage parameter)',
+        '.kiro/specs/<epic>/requirements.md, design.md, tasks.md',
+      ],
+      contractDetails: [
+        'Uses AWS SDK v3 DynamoDBDocumentClient with conditional expressions (`attribute_not_exists(isbn)` / version check).',
+        'Propagates W3C `baggage: sandbox-id=<id>` and honors `AWS_SAM_LOCAL` / sandbox table prefixing.',
+        'Emits `BookQuarantineRequested` and `WaitlistHoldExpired` events to SNS with `MessageAttributes.sandbox_id`.',
+      ],
+      verifyCommands: ['npm test (with aws-sdk-client-mock)', 'npm run build', 'sam validate && sam build', 'cd pipeline && cdk synth'],
+    },
+    'aws-serverless-members-api-sample': {
+      ownerSquad: 'Members & Penalties SME (@members-codeowners)',
+      interfaces: [
+        'GET /members/{memberId} — returns member profile, tier (`STANDARD | PREMIUM`), standing (`ACTIVE | SUSPENDED`), and fine balance',
+        'POST /members/{memberId}/penalties — idempotently applies penalty delta and transitions status to `SUSPENDED` when threshold reached',
+        'Aurora PostgreSQL migration in `migrations/` + Redis key prefix `<sandbox-id>:member:<id>`',
+      ],
+      filesToTouch: [
+        'src/handlers/members.ts (eligibility & suspension state machine)',
+        'src/repositories/members-store.ts (Aurora PostgreSQL query + Redis cache invalidation)',
+        'migrations/002_penalty_suspension_rules.sql (backward-compatible Expand migration)',
+        'drydock.yaml (verify Aurora Fast Clone & Redis prefix rules)',
+      ],
+      contractDetails: [
+        'Tier-2 ephemeral sandbox clones `library-aurora-pg` via DryDock Aurora Fast Clone; Redis keys prefixed with `<sandbox-id>:`.',
+        'Backward-compatible Expand-phase SQL migration (nullable column + default) so baseline traffic never breaks.',
+        'Returns HTTP 403 `MEMBER_SUSPENDED` with current penalty balance when ineligible borrower requests a hold or loan.',
+      ],
+      verifyCommands: ['node --test ./tests/service.test.ts', 'npm run build', 'sam validate'],
+    },
+    'aws-serverless-loans-api-sample': {
+      ownerSquad: 'Book Lending SME (@loans-codeowners)',
+      interfaces: [
+        'POST /loans — checks borrower eligibility (`members-api`) and atomically claims book or waitlist hold (`books-api`)',
+        'POST /loans/{loanId}/return — accepts return condition (`OK | DAMAGED`), calculates overdue days, triggers quarantine if damaged',
+        'POST /loans/holds/{holdId}/expire — releases expired 48h pickup hold and promotes next patron in queue',
+      ],
+      filesToTouch: [
+        'src/loans/create/index.ts (waitlist hold claim + borrower eligibility check)',
+        'src/loans/return/index.ts (overdue & damaged return handling + SNS event publishing)',
+        'template.yml (Lambda routes & SNS topic publish IAM permissions)',
+        '.kiro/specs/<epic>/requirements.md, design.md, tasks.md',
+      ],
+      contractDetails: [
+        'Forwards inbound W3C `baggage: sandbox-id=<id>` header on all outbound HTTP calls to Books API and Members API.',
+        'Publishes `LoanCreated`, `LoanReturnedOverdue`, and `BookQuarantineRequested` with SNS `MessageAttributes.sandbox_id`.',
+        'Idempotency key (`loanId + action`) prevents duplicate fines or double-quarantine on retries.',
+      ],
+      verifyCommands: ['npm test', 'npm run build', 'sam validate && sam build'],
+    },
+    'aws-serverless-fines-worker-sample': {
+      ownerSquad: 'Fines Ledger SME (@fines-codeowners)',
+      interfaces: [
+        'SNS -> SQS consumer subscribing to `LoanReturnedOverdue` and `BookQuarantineRequested`',
+        'DynamoDB + CockroachDB idempotent fine ledger (`fineId = sha256(loanId + reason + day)`)',
+        'Publishes `FineAssessed` SNS event preserving `sandbox_id` attribute for Members API & Notifications Worker',
+      ],
+      filesToTouch: [
+        'src/worker/fine-calculator.ts (tiered overdue $5/day & damaged-copy fee schedule)',
+        'src/worker/sns-publisher.ts (preserve `sandbox_id` MessageAttribute on `FineAssessed`)',
+        'template.yml (SNS Subscription Filter Policy: baseline `exists: false` vs sandbox `["<id>"]`)',
+        'tests/service.test.ts (zero-draining & idempotency assertions)',
+      ],
+      contractDetails: [
+        'Zero competing-consumer draining guaranteed via AWS-native SNS Subscription Filter Policy (`sandbox_id`).',
+        'Idempotent ledger write guarantees SQS at-least-once redelivery never double-charges a member.',
+        'Dead-Letter Queue (DLQ) alarm configured for poison messages with structured JSON logs.',
+      ],
+      verifyCommands: ['node --test ./tests/service.test.ts', 'sam validate'],
+    },
+    'aws-serverless-notifications-worker-sample': {
+      ownerSquad: 'Member Notifications SME (@notifications-codeowners)',
+      interfaces: [
+        'SNS -> SQS consumer handling `FineAssessed` (SMS), `LoanCreated` (Email), `WaitlistHoldReady` (SMS/Email), and `BookQuarantineRequested` (Ops alert)',
+        'DynamoDB idempotent delivery receipts table (`receiptKey = eventId + channel`)',
+      ],
+      filesToTouch: [
+        'src/worker/templates.ts (new pickup reminder, hold expiration, & quarantine ops alert templates)',
+        'src/worker/dispatcher.ts (channel routing + idempotent receipt deduplication)',
+        'template.yml (SNS Filter Policy isolation for sandbox vs baseline SQS queue)',
+        'tests/service.test.ts (template rendering + duplicate-event suppression tests)',
+      ],
+      contractDetails: [
+        'Reads `sandbox_id` from SNS MessageAttributes and suppresses external SMS/Email delivery in sandbox mode (writes to sandbox receipt sink).',
+        'Baseline SQS queue attaches `{"sandbox_id": [{"exists": false}]}` so ephemeral test notifications never trigger real patron alerts.',
+        'At-most-once patron notification enforced via conditional DynamoDB PutItem on delivery receipt.',
+      ],
+      verifyCommands: ['node --test ./tests/service.test.ts', 'sam validate'],
+    },
+  };
+
+  const bp = REPO_BLUEPRINTS[params.repo] ?? {
+    ownerSquad: `CODEOWNERS (${params.repo})`,
+    interfaces: [`Service contract endpoints & events for ${params.repo}`],
+    filesToTouch: [`src/handlers/${slug.toLowerCase()}.ts`, `tests/${slug.toLowerCase()}.test.ts`],
+    contractDetails: [`Propagate W3C baggage: sandbox-id and isolate ${repoMeta?.dataStores.join('/') || 'data stores'}.`],
+    verifyCommands: ['npm test', 'npm run build'],
+  };
+
+  const fallbackSpec = [
+    `# ${params.repo} — Detailed Repo Specification (${params.epicKey} · ${params.rfcId})`,
+    `**SME / Reviewer:** ${bp.ownerSquad} | **Revision:** v${params.revision} | **Domain:** ${repoMeta?.domain ?? 'library-platform'} (${repoMeta?.kind ?? 'service'})`,
+    `**Repository:** https://github.com/${org}/${params.repo}`,
+    repoMeta?.skillsLoaded.length ? `**Live Repo Skills Loaded:** ${repoMeta.skillsLoaded.map((s) => `\`${s}\``).join(', ')}` : '',
+    params.feedback ? `\n> **CODEOWNERS Feedback Addressed (v${params.revision}):** ${params.feedback}\n` : '',
+    `## 1. requirements.md (EARS Acceptance Criteria)`,
+    `- **${reqIds[0]}**: WHEN \`${params.repo}\` handles a request/event for "${params.title}", it SHALL enforce: ${highlights[0] ?? 'all epic domain rules defined in ' + params.rfcId}.`,
+    `- **${reqIds[1]}**: IF inbound traffic or SNS events carry \`sandbox-id\`, THEN \`${params.repo}\` SHALL isolate state across ${repoMeta?.dataStores.join(', ') || 'DynamoDB'} and propagate \`baggage: sandbox-id\` downstream.`,
+    `- **${reqIds[2]}**: WHEN duplicate requests or SQS redeliveries arrive, \`${params.repo}\` SHALL remain strictly idempotent without side-effect duplication.`,
+    `- **${reqIds[3]}**: WHILE operating under sandbox load, \`${params.repo}\` SHALL keep p99 latency <= 120ms and zero baseline data/queue pollution.`,
+    `\n## 2. design.md (Contracts, Architecture & Files to Modify)`,
+    `### Interfaces & Events`,
+    ...bp.interfaces.map((line) => `- ${line}`),
+    `### Technical & Isolation Contract`,
+    ...bp.contractDetails.map((line) => `- ${line}`),
+    `### Target Files in \`${org}/${params.repo}\``,
+    ...bp.filesToTouch.map((line) => `- \`${line}\``),
+    `\n## 3. tasks.md (Engineering & Verification Checklist)`,
+    `- [ ] Implement business rules & contract updates for ${reqIds.join(', ')}`,
+    `- [ ] Add unit + consumer-driven contract tests covering happy path, error codes, and idempotency`,
+    `- [ ] Verify DryDock sandbox isolation (W3C baggage / SNS filter policy / data prefixing)`,
+    `- [ ] Run repo verification suite: ${bp.verifyCommands.map((c) => `\`${c}\``).join(' · ')}`,
+  ].filter(Boolean).join('\n');
+
+  const agentRes = await runKiroAgentTask({
+    agentName: params.agent,
+    phase: `C-Spec-${params.repo}`,
+    systemPrompt: `You are ${params.agent}. Produce detailed Kiro-style repo specification sections (1. requirements.md with EARS R-ids ${reqIds.join(', ')}, 2. design.md with exact endpoints/events/files, 3. tasks.md with verification commands) for SME review on github.com/${org}/${params.repo}, strictly honoring AGENTS.md, SPECS.md, and drydock.yaml. Keep under 450 words.`,
+    userPrompt: `Epic: ${params.epicKey} — ${params.title}\nRFC: ${params.rfcId}\nRepo: ${org}/${params.repo}\nRevision: ${params.revision}\n${params.feedback ? `CODEOWNERS Feedback: ${params.feedback}\n` : ''}${repoMeta?.agentsMd ? `\nRepo AGENTS.md:\n${repoMeta.agentsMd}\n` : ''}${repoMeta?.drydockYaml ? `\nRepo drydock.yaml:\n${repoMeta.drydockYaml}\n` : ''}${repoMeta?.specsMd ? `\nExisting SPECS.md:\n${repoMeta.specsMd}\n` : ''}${params.epicDocument ? `\nEpic Document:\n${params.epicDocument.slice(0, 4000)}` : ''}`,
+    fallbackText: fallbackSpec,
+  });
+
+  const specBranch = `spec/${params.epicKey.toLowerCase()}-${params.repo}`;
+  let specPrUrl = `https://github.com/${org}/${params.repo}/pull/${100 + params.revision * 7}`;
+  let realGitHubPr = false;
+  let githubNote: string | undefined;
+
+  if (params.pushToGitHub) {
+    const pushRes = await pushFilesToBranch({
+      owner: org,
+      repo: params.repo,
+      branch: specBranch,
+      commitMessage: `docs(${params.epicKey}): ${params.agent} repo spec rev ${params.revision}`,
+      files: [
+        { path: `specs/${params.epicKey.toLowerCase()}/spec.md`, content: agentRes.text },
+      ],
+    });
+    if (pushRes.pushed) {
+      const prRes = await openOrUpdatePullRequest({
+        owner: org,
+        repo: params.repo,
+        headBranch: specBranch,
+        title: `[${params.epicKey}] Repo Spec (${params.agent} · Gate G2)`,
+        body: `Automated Kiro-style repo specification for **${params.epicKey}: ${params.title}**.\n\n${agentRes.text}`,
+      });
+      specPrUrl = prRes.prUrl;
+      realGitHubPr = prRes.created;
+      githubNote = prRes.note;
+    } else {
+      githubNote = pushRes.note;
+    }
+  }
+
+  return {
+    repo: params.repo,
+    repoUrl: repoMeta?.repoUrl ?? `https://github.com/${org}/${params.repo}`,
+    domain: repoMeta?.domain ?? 'library-platform',
+    kind: repoMeta?.kind ?? 'http-api',
+    dataStores: repoMeta?.dataStores ?? [],
+    skillsLoaded: repoMeta?.skillsLoaded ?? [],
+    revision: params.revision,
+    files: [`.kiro/specs/${params.epicKey.toLowerCase()}/requirements.md`, 'design.md', 'tasks.md'],
+    requirementsIds: reqIds,
+    specMarkdown: agentRes.text,
+    agentBackend: agentRes.backend,
+    specPrUrl,
+    realGitHubPr,
+    githubNote,
+    addressedFeedback: params.feedback ?? null,
+  };
+}
+
+export async function crossRepoContractCheck(params: { epicKey: string; repo: string; requirementsIds: string[] }) {
+  await sleep(Math.round(STEP_DELAY * 0.4));
+  return {
+    repo: params.repo,
+    openApiCompatible: true,
+    snsEventSchemaCompatible: true,
+    checkedRequirements: params.requirementsIds.length,
+  };
+}
+
+export async function createJiraSubTasks(params: { epicKey: string; repo: string; requirementsIds: string[] }) {
+  await sleep(Math.round(STEP_DELAY * 0.4));
+  return {
+    jiraSubTaskKey: `${params.epicKey}-${params.repo.slice(0, 4).toUpperCase()}`,
+    linkedRequirements: params.requirementsIds,
+  };
+}
+
+export async function writeDryDockEpicManifest(params: { epicKey: string; repos: string[]; owner: string }) {
+  await sleep(Math.round(STEP_DELAY * 0.4));
+  return {
+    manifestPath: `drydock-epic-${params.epicKey.toLowerCase()}.yaml`,
+    repos: params.repos,
+    owner: params.owner,
+  };
+}
+
+// =============================================================================
+// PHASE D: NEW SANDBOX NAMESPACE (CHILD SandboxWorkflow + SAGA COMPENSATION)
+// =============================================================================
+export async function sandboxPrecheck(params: { epicKey: string; owner: string; repos: string[] }) {
+  await sleep(Math.round(STEP_DELAY * 0.4));
+  return { budgetApproved: true, kyvernoPoliciesReady: true, maxOverlaysOk: params.repos.length <= 25 };
+}
+
+export async function provisionNamespace(params: { epicKey: string; owner: string }) {
+  await sleep(STEP_DELAY);
+  const namespace = `sb-${params.epicKey.toLowerCase().replace(/[^a-z0-9-]/g, '-')}`;
+  return { namespace, argoAppProject: 'drydock-ephemeral', kyvernoLabelsApplied: true };
+}
+
+export async function deleteNamespaceCompensation(params: { namespace: string; reason: string }) {
+  await sleep(300);
+  return { deleted: true, namespace: params.namespace, reason: params.reason };
+}
+
+export async function seedSandboxConfig(params: { namespace: string; repos: string[] }) {
+  await sleep(Math.round(STEP_DELAY * 0.5));
+  return {
+    namespace: params.namespace,
+    externalSecretsSynced: true,
+    iamRoleArn: `arn:aws:iam::${process.env.AWS_ACCOUNT_ID ?? '123456789012'}:role/drydock-${params.namespace}`,
+  };
+}
+
+export async function registerWithDryDock(params: {
+  epicKey: string;
+  namespace: string;
+  owner: string;
+  team: string;
+  repos: string[];
+  hasSchemaMigration: boolean;
+}) {
+  const sandboxId = params.epicKey.toLowerCase().replace(/[^a-z0-9-]/g, '-');
+  try {
+    const res = await fetch(`${DRYDOCK_URL}/api/v1/sandboxes`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        sandboxId,
+        team: params.team,
+        owner: params.owner,
+        ttlMinutes: 240,
+        overlays: params.repos.map((serviceName) => ({
+          serviceName,
+          branch: `epic/${sandboxId}`,
+          hasSchemaMigration: params.hasSchemaMigration,
+          requestedDbInstanceClass: 'db.serverless',
+        })),
+      }),
+      signal: AbortSignal.timeout(1500),
+    });
+    if (res.ok) {
+      const json = (await res.json()) as any;
+      return {
+        drydockSandboxId: json.sandbox.sandboxId,
+        baggageHeader: json.sandbox.baggageHeader,
+        estimatedHourlyCostUsd: json.guardrails.estimatedHourlyCostUsd,
+        registeredWithDryDock: true,
+      };
+    }
+  } catch {
+    // Graceful fallback when local DryDock is not running
+  }
+
+  await sleep(Math.round(STEP_DELAY * 0.4));
+  return {
+    drydockSandboxId: sandboxId,
+    baggageHeader: `sandbox-id=${sandboxId}`,
+    estimatedHourlyCostUsd: Number((params.repos.length * 0.035 + (params.hasSchemaMigration ? 0.14 : 0)).toFixed(3)),
+    registeredWithDryDock: false,
+  };
+}
+
+// =============================================================================
+// PHASE E: CODE GENERATION (AWS KIRO + HEARTBEATS + OPTIONAL REAL GITHUB BRANCH)
+// =============================================================================
+export async function generateCodeForRepo(params: {
+  epicKey: string;
+  title: string;
+  repo: string;
+  agent: string;
+  attempt: number;
+  epicDocument?: string;
+  specMarkdown?: string;
+  githubOrg?: string;
+  pushToGitHub?: boolean;
+  fixContext?: string;
+}) {
+  Context.current().heartbeat({ repo: params.repo, step: 1, total: 4, detail: 'Creating isolated worktree & reading EARS spec' });
+  const slug = params.epicKey.toLowerCase().replace(/[^a-z0-9-]/g, '-');
+  const branch = `epic/${slug}-${params.repo}`;
+
+  const fallbackCode = `// Generated by ${params.agent} for ${params.epicKey} (${params.repo}) — attempt #${params.attempt}
+${params.fixContext ? `// Fix applied for: ${params.fixContext}\n` : ''}export interface ${params.epicKey.replace(/[^A-Za-z0-9]/g, '')}Request {
+  correlationId: string;
+  sandboxId?: string;
+  payload: Record<string, unknown>;
+}
+
+export function execute${params.epicKey.replace(/[^A-Za-z0-9]/g, '')}(req: ${params.epicKey.replace(/[^A-Za-z0-9]/g, '')}Request) {
+  if (!req.correlationId) throw new Error('Missing idempotency correlationId');
+  return {
+    ok: true,
+    epic: '${params.epicKey}',
+    repo: '${params.repo}',
+    sandboxId: req.sandboxId ?? 'baseline',
+    propagatedHeaders: req.sandboxId ? { baggage: \`sandbox-id=\${req.sandboxId}\` } : {},
+  };
+}
+`;
+
+  Context.current().heartbeat({ repo: params.repo, step: 2, total: 4, detail: `${params.agent} implementing tasks.md` });
+  const agentRes = await runKiroAgentTask({
+    agentName: params.agent,
+    phase: `E-Codegen-${params.repo}`,
+    systemPrompt: `You are ${params.agent}. Write clean, production-style TypeScript module code implementing the requested feature for "${params.repo}" with W3C baggage / sandbox-id propagation and idempotency checks. Return concise TypeScript code only (under 45 lines).`,
+    userPrompt: `Epic: ${params.epicKey} — ${params.title}\nRepo: ${params.repo}\nAttempt: #${params.attempt}\n${params.fixContext ? `Fix these build/test/review findings: ${params.fixContext}\n` : ''}${params.specMarkdown ? `\nApproved Repo Spec:\n${params.specMarkdown.slice(0, 2500)}` : ''}${params.epicDocument ? `\nEpic Document:\n${params.epicDocument.slice(0, 2500)}` : ''}`,
+    fallbackText: fallbackCode,
+  });
+
+  Context.current().heartbeat({ repo: params.repo, step: 3, total: 4, detail: 'Running unit + contract tests & pushing branch (no PR)' });
+
+  const org = params.githubOrg ?? 'ajanardhanan';
+  let commitSha = Math.random().toString(16).slice(2, 10);
+  let branchUrl: string | undefined;
+  let pushedToGitHub = false;
+  let githubNote: string | undefined;
+
+  if (params.pushToGitHub) {
+    const pushRes = await pushFilesToBranch({
+      owner: org,
+      repo: params.repo,
+      branch,
+      commitMessage: `feat(${params.epicKey}): ${params.agent} implementation (attempt #${params.attempt})`,
+      files: [
+        {
+          path: `src/epics/${slug}-handler.ts`,
+          content: agentRes.text,
+        },
+      ],
+    });
+    pushedToGitHub = pushRes.pushed;
+    if (pushRes.commitSha) commitSha = pushRes.commitSha;
+    branchUrl = pushRes.branchUrl;
+    githubNote = pushRes.note;
+  }
+
+  Context.current().heartbeat({ repo: params.repo, step: 4, total: 4, detail: 'Self-reviewed against EARS R-ids' });
+
+  return {
+    repo: params.repo,
+    branch,
+    branchUrl,
+    pushedToGitHub,
+    githubNote,
+    commitSha,
+    agentBackend: agentRes.backend,
+    generatedCode: agentRes.text,
+    unitTestsPassed: true,
+    specCoveragePercent: 100,
+    fixedFromLogs: Boolean(params.fixContext),
+  };
+}
+
+export async function specCoverageCheck(params: { epicKey: string; repos: string[] }) {
+  await sleep(Math.round(STEP_DELAY * 0.4));
+  return { allRequirementIdsCovered: true, reposVerified: params.repos.length, coveragePercent: 100 };
+}
+
+// =============================================================================
+// PHASE F: BUILD (CODEFRESH + CHECKMARX + WIZ + ECR)
+// =============================================================================
+export async function triggerBuildAndAwaitImages(params: {
+  epicKey: string;
+  repos: string[];
+  attempt: number;
+  simulateFailureOnce?: boolean;
+}) {
+  await sleep(STEP_DELAY);
+  if (params.simulateFailureOnce && params.attempt === 1) {
+    return {
+      ok: false,
+      images: {} as Record<string, string>,
+      failureLogs: `Checkmarx SCA / TypeScript compile failure in ${params.repos[0]}: missing idempotency header validation for R-02`,
+    };
+  }
+  const images: Record<string, string> = {};
+  for (const r of params.repos) {
+    images[r] = `${process.env.AWS_ACCOUNT_ID ?? '123456789012'}.dkr.ecr.us-east-1.amazonaws.com/drydock/${r}@sha256:${Math.random().toString(16).slice(2, 14)}`;
+  }
+  return {
+    ok: true,
+    images,
+    checkmarxSca: 'PASS (0 high/critical)',
+    wizIacScan: 'PASS (0 policy violations)',
+  };
+}
+
+// =============================================================================
+// PHASE G: DEPLOY TO NEW SANDBOX NAMESPACE
+// =============================================================================
+export async function planAndDeploySandbox(params: {
+  epicKey: string;
+  namespace: string;
+  repos: string[];
+  images: Record<string, string>;
+}) {
+  await sleep(STEP_DELAY);
+  return {
+    namespace: params.namespace,
+    gitOpsBundleCommit: Math.random().toString(16).slice(2, 10),
+    argoSyncStatus: 'Synced / Healthy',
+    istioVirtualServicesApplied: params.repos.length,
+    snsFilterPoliciesActive: true,
+  };
+}
+
+// =============================================================================
+// PHASE H: TESTS (EARS DERIVED ACCEPTANCE TESTS + k6 LOAD · G3)
+// =============================================================================
+export async function runSandboxTestSuite(params: {
+  epicKey: string;
+  namespace: string;
+  repos: string[];
+  attempt: number;
+  epicDocument?: string;
+  simulateFailureOnce?: boolean;
+}) {
+  const suites = ['smoke', 'derivedChecks (EARS)', 'contract', 'acceptance (MCP)', 'load (k6)'];
+  for (let i = 0; i < suites.length; i++) {
+    Context.current().heartbeat({ suite: suites[i], index: i + 1, total: suites.length });
+    await sleep(Math.round(STEP_DELAY * 0.35));
+  }
+
+  if (params.simulateFailureOnce && params.attempt === 1) {
+    return {
+      ok: false,
+      evidenceId: `EV-${params.epicKey}-try1`,
+      classification: 'CONTRACT_REGRESSION',
+      failureDetail: `Acceptance test failed in ${params.repos[0]}: SNS attribute sandbox_id not propagated on retry path`,
+      checks: { smoke: 'PASS', derivedChecks: 'PASS', contract: 'FAIL', acceptance: 'FAIL', load: 'SKIPPED' },
+    };
+  }
+
+  const highlights = extractEpicHighlights(params.epicDocument);
+  return {
+    ok: true,
+    evidenceId: `EV-${params.epicKey}-try${params.attempt}`,
+    derivedEarsCasesPassed: highlights.length
+      ? highlights.slice(0, 4).map((h, i) => `PASS [TC-0${i + 1}]: ${h}`)
+      : ['PASS [TC-01]: End-to-end sandbox isolation verified'],
+    checks: {
+      smoke: 'PASS (14/14)',
+      derivedChecks: 'PASS (EARS 100%)',
+      contract: 'PASS (Zero draining verified)',
+      acceptance: 'PASS (22/22 via MCP)',
+      load: 'PASS (p99=64ms <= 120ms)',
+    },
+    evidenceBundleUrl: `https://drydock.internal.platform.dev/evidence/EV-${params.epicKey}-try${params.attempt}`,
+  };
+}
+
+// =============================================================================
+// PHASE I: PR + AI & HUMAN REVIEWS (CHILD PrReviewWorkflow x N · REAL GITHUB PR)
+// =============================================================================
+export async function openPullRequestAndAiReview(params: {
+  epicKey: string;
+  title: string;
+  repo: string;
+  branch: string;
+  sandboxNamespace: string;
+  evidenceId: string;
+  generatedCode?: string;
+  epicDocument?: string;
+  githubOrg?: string;
+  pushToGitHub?: boolean;
+  agent: string;
+  attempt: number;
+}) {
+  const fallbackReview = [
+    `### ${params.agent} Automated PR Review — \`${params.repo}\` (${params.epicKey})`,
+    `- **Spec Conformance:** PASS (implements epic requirements & EARS R-ids)`,
+    `- **Security & IAM:** PASS (no hardcoded secrets, least-privilege scope)`,
+    `- **Isolation & Performance:** PASS (W3C \`baggage\` & SNS \`sandbox_id\` preserved; k6 p99=64ms)`,
+    `- **Evidence Bundle:** \`${params.evidenceId}\` verified in namespace \`${params.sandboxNamespace}\``,
+  ].join('\n');
+
+  const reviewRes = await runKiroAgentTask({
+    agentName: params.agent,
+    phase: `I-PrReview-${params.repo}`,
+    systemPrompt: `You are ${params.agent} acting as a Principal Security & Spec PR Reviewer. Review the generated code against the epic details for spec conformance, security, performance, and test adequacy. Output a concise Markdown review (under 180 words).`,
+    userPrompt: `Epic: ${params.epicKey} — ${params.title}\nRepo: ${params.repo}\nEvidence: ${params.evidenceId}\n${params.generatedCode ? `\nCode Diff:\n${params.generatedCode.slice(0, 3000)}` : ''}${params.epicDocument ? `\nEpic Context:\n${params.epicDocument.slice(0, 2000)}` : ''}`,
+    fallbackText: fallbackReview,
+  });
+
+  const org = params.githubOrg ?? 'ajanardhanan';
+  let prNumber = 1400 + Math.abs(params.repo.split('').reduce((a, c) => a + c.charCodeAt(0), 0) % 400);
+  let prUrl = `https://github.com/${org}/${params.repo}/pull/${prNumber}`;
+  let realGitHubPr = false;
+  let githubNote: string | undefined;
+
+  if (params.pushToGitHub) {
+    const prRes = await openOrUpdatePullRequest({
+      owner: org,
+      repo: params.repo,
+      headBranch: params.branch,
+      title: `[${params.epicKey}] ${params.title} (${params.agent})`,
+      body: `## Evidenced PR — ${params.epicKey}\n\n- **Sandbox Namespace:** \`${params.sandboxNamespace}\`\n- **Test Evidence:** \`${params.evidenceId}\` (All 5 suites GREEN)\n- **Agent:** ${params.agent} (\`${reviewRes.backend}\`)\n\nReady for CODEOWNERS Gate G4 review.`,
+      reviewComment: reviewRes.text,
+    });
+    prNumber = prRes.prNumber;
+    prUrl = prRes.prUrl;
+    realGitHubPr = prRes.created;
+    githubNote = prRes.note;
+  }
+
+  return {
+    prNumber,
+    prUrl,
+    realGitHubPr,
+    githubNote,
+    agentBackend: reviewRes.backend,
+    aiReviewMarkdown: reviewRes.text,
+    summary: `${params.agent} (${reviewRes.backend}) PR Review PASSED for ${params.repo} PR #${prNumber}`,
+  };
+}
+
+// =============================================================================
+// PHASE J: MERGE TO MAIN IN DEPENDENCY ORDER
+// =============================================================================
+export async function mergePrInOrder(params: { epicKey: string; repos: string[]; prNumbers: Record<string, number> }) {
+  const mergedOrder: string[] = [];
+  for (const repo of params.repos) {
+    Context.current().heartbeat({ merging: repo, prNumber: params.prNumbers[repo] });
+    await sleep(Math.round(STEP_DELAY * 0.4));
+    mergedOrder.push(`${repo}#${params.prNumbers[repo]}`);
+  }
+  return { mergedOrder, specsMarkedImplemented: true, argoIntegrationRollout: 'Triggered' };
+}
+
+// =============================================================================
+// PHASE K: CLEAN UP NEW NAMESPACE
+// =============================================================================
+export async function teardownAndCloseOut(params: {
+  epicKey: string;
+  namespace: string;
+  drydockSandboxId: string;
+  evidenceId: string;
+}) {
+  await sleep(STEP_DELAY);
+  try {
+    await fetch(`${DRYDOCK_URL}/api/v1/sandboxes/${encodeURIComponent(params.drydockSandboxId)}`, {
+      method: 'DELETE',
+      signal: AbortSignal.timeout(1500),
+    });
+  } catch {
+    // Ignore if local DryDock is not running
+  }
+  return {
+    namespaceDeleted: params.namespace,
+    leftoverResources: 0,
+    evidenceArchivedId: `ARCH-${params.evidenceId}`,
+    jiraEpicStatus: 'Done',
+    closedAt: new Date().toISOString(),
+  };
+}

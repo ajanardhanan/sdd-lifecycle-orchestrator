@@ -1,0 +1,27 @@
+{
+  "name": "sdd-lifecycle-orchestrator",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Spec-Driven Development Lifecycle (Phase A-K) orchestrated by Temporal with Child Workflows, Human Gates (G1-G4), Saga Rollback, and Live Traceability Console",
+  "scripts": {
+    "build": "tsc",
+    "temporal": ".\\bin\\temporal.exe server start-dev --ui-port 8233 --search-attribute EpicKey=Keyword --search-attribute CurrentPhase=Keyword --search-attribute PendingGate=Keyword --search-attribute Owner=Keyword",
+    "worker": "npx tsx src/worker.ts",
+    "console": "npx tsx src/console-server.ts",
+    "demo": "npx tsx src/run-demo.ts",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@aws-sdk/client-bedrock-runtime": "^3.1195.0",
+    "@temporalio/activity": "^1.11.7",
+    "@temporalio/client": "^1.11.7",
+    "@temporalio/common": "^1.11.7",
+    "@temporalio/worker": "^1.11.7",
+    "@temporalio/workflow": "^1.11.7"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "tsx": "^4.19.2",
+    "typescript": "^5.7.2"
+  }
+}

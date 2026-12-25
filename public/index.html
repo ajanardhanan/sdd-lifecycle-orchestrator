@@ -1,0 +1,1539 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>SDD Lifecycle — Spec-Driven Orchestrator</title>
+  <style>
+    @layer base, tokens, layout, components;
+
+    @layer tokens {
+      :root {
+        color-scheme: light;
+        --bg-canvas: #ffffff;
+        --bg-subtle: #f6f8fa;
+        --bg-hover: #f3f4f6;
+        --bg-selected: #eff6ff;
+        --bg-code: #f6f8fa;
+        --border: #d0d7de;
+        --border-muted: #e5e7eb;
+        --ink: #1f2328;
+        --ink-secondary: #59636e;
+        --ink-tertiary: #6e7781;
+
+        --primary: #0969da;
+        --primary-hover: #0550ae;
+        --primary-subtle: #ddf4ff;
+
+        --success: #1a7f37;
+        --success-bg: #dafbe1;
+        --success-border: #82e09b;
+
+        --warn: #9a6700;
+        --warn-bg: #fff8c5;
+        --warn-border: #d4a72c;
+
+        --danger: #cf222e;
+        --danger-bg: #ffebe9;
+        --danger-border: #f4a3a8;
+
+        --loop: #6639ba;
+        --loop-bg: #fbefff;
+
+        --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans", Helvetica, Arial, sans-serif;
+        --font-mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace;
+        --radius: 6px;
+      }
+    }
+
+    @layer base {
+      html, body, header, main, aside, section, div, form, input, select, button, table, th, td, pre, dialog {
+        box-sizing: border-box;
+      }
+      body {
+        margin: 0;
+        font-family: var(--font-sans);
+        font-size: 14px;
+        line-height: 1.5;
+        color: var(--ink);
+        background: var(--bg-canvas);
+        -webkit-font-smoothing: antialiased;
+      }
+      a { color: var(--primary); text-decoration: none; }
+      a:hover { text-decoration: underline; }
+    }
+
+    @layer layout {
+      .topbar {
+        position: sticky;
+        inset-block-start: 0;
+        z-index: 20;
+        block-size: 54px;
+        padding-inline: 20px;
+        background: var(--bg-subtle);
+        border-block-end: 1px solid var(--border);
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 16px;
+      }
+
+      .app-shell {
+        display: grid;
+        grid-template-columns: 288px minmax(0, 1fr);
+        min-block-size: calc(100dvh - 54px);
+      }
+
+      @media (max-width: 960px) {
+        .app-shell { grid-template-columns: 1fr; }
+      }
+
+      .sidebar {
+        background: var(--bg-subtle);
+        border-inline-end: 1px solid var(--border);
+        padding: 16px 12px;
+        display: flex;
+        flex-direction: column;
+        gap: 10px;
+      }
+
+      .workspace {
+        padding: 24px 28px 48px;
+        max-inline-size: 1320px;
+        inline-size: 100%;
+        display: flex;
+        flex-direction: column;
+        gap: 20px;
+      }
+
+      .stage-row {
+        display: grid;
+        grid-template-columns: repeat(6, minmax(0, 1fr));
+        gap: 8px;
+      }
+
+      .stage-row.row-2 {
+        grid-template-columns: repeat(5, minmax(0, 1fr));
+        margin-block-start: 8px;
+      }
+
+      @media (max-width: 1040px) {
+        .stage-row, .stage-row.row-2 { grid-template-columns: repeat(auto-fit, minmax(145px, 1fr)); }
+      }
+    }
+
+    @layer components {
+      .brand {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        font-size: 14px;
+        color: var(--ink);
+      }
+
+      .brand-mark {
+        display: inline-grid;
+        place-items: center;
+        inline-size: 24px;
+        block-size: 24px;
+        border-radius: 5px;
+        background: var(--ink);
+        color: #ffffff;
+        font-weight: 700;
+        font-size: 12px;
+        letter-spacing: -0.02em;
+      }
+
+      .brand-sep { color: var(--border); font-weight: 300; }
+      .brand-sub { color: var(--ink-secondary); font-weight: 500; }
+
+      .topbar-right {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+      }
+
+      .conn-status {
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        font-size: 12px;
+        color: var(--ink-secondary);
+        padding-inline: 8px;
+      }
+
+      .dot {
+        display: inline-block;
+        inline-size: 8px;
+        block-size: 8px;
+        border-radius: 50%;
+        flex-shrink: 0;
+      }
+
+      .dot-ok { background: var(--success); }
+      .dot-run { background: var(--primary); }
+      .dot-warn { background: var(--warn); }
+      .dot-danger { background: var(--danger); }
+      .dot-loop { background: var(--loop); }
+      .dot-muted { background: #afb8c1; }
+
+      .btn {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        gap: 6px;
+        padding: 5px 12px;
+        block-size: 32px;
+        border-radius: var(--radius);
+        border: 1px solid var(--border);
+        background: var(--bg-canvas);
+        color: var(--ink);
+        font: 500 13px/1 var(--font-sans);
+        cursor: pointer;
+        white-space: nowrap;
+        transition: background-color 120ms ease, border-color 120ms ease;
+      }
+
+      .btn:hover { background: var(--bg-hover); text-decoration: none; }
+
+      .btn-primary {
+        background: var(--primary);
+        border-color: var(--primary);
+        color: #ffffff;
+      }
+      .btn-primary:hover { background: var(--primary-hover); border-color: var(--primary-hover); }
+
+      .btn-success {
+        background: var(--success);
+        border-color: var(--success);
+        color: #ffffff;
+      }
+      .btn-success:hover { filter: brightness(0.94); }
+
+      .btn-danger-outline {
+        background: var(--bg-canvas);
+        border-color: var(--danger-border);
+        color: var(--danger);
+      }
+      .btn-danger-outline:hover { background: var(--danger-bg); }
+
+      .sidebar-header {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        padding-inline: 6px;
+        font-size: 12px;
+        font-weight: 600;
+        color: var(--ink-secondary);
+        text-transform: uppercase;
+        letter-spacing: 0.04em;
+      }
+
+      .epic-list {
+        display: flex;
+        flex-direction: column;
+        gap: 4px;
+      }
+
+      .epic-item {
+        padding: 10px 10px;
+        border-radius: var(--radius);
+        border: 1px solid transparent;
+        cursor: pointer;
+        display: grid;
+        gap: 3px;
+        transition: background-color 120ms ease;
+      }
+
+      .epic-item:hover { background: #eaeef2; }
+
+      .epic-item.selected {
+        background: var(--bg-canvas);
+        border-color: var(--border);
+        box-shadow: 0 1px 2px rgba(31, 35, 40, 0.04);
+      }
+
+      .epic-item-top {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+      }
+
+      .epic-key {
+        font-family: var(--font-mono);
+        font-size: 12px;
+        font-weight: 600;
+        color: var(--ink);
+      }
+
+      .epic-title-sm {
+        font-size: 13px;
+        color: var(--ink);
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+
+      .epic-meta-sm {
+        font-size: 12px;
+        color: var(--ink-secondary);
+        display: flex;
+        align-items: center;
+        gap: 6px;
+      }
+
+      .status-tag {
+        display: inline-flex;
+        align-items: center;
+        gap: 5px;
+        padding: 1px 7px;
+        border-radius: 12px;
+        font-size: 11px;
+        font-weight: 600;
+        border: 1px solid transparent;
+        white-space: nowrap;
+      }
+
+      .tag-ok { background: var(--success-bg); color: var(--success); border-color: var(--success-border); }
+      .tag-warn { background: var(--warn-bg); color: var(--warn); border-color: var(--warn-border); }
+      .tag-run { background: var(--primary-subtle); color: var(--primary); border-color: #9ecbff; }
+      .tag-loop { background: var(--loop-bg); color: var(--loop); border-color: #d8b9ff; }
+      .tag-muted { background: var(--bg-subtle); color: var(--ink-secondary); border-color: var(--border); }
+
+      /* Detail Header */
+      .detail-header {
+        display: flex;
+        flex-wrap: wrap;
+        justify-content: space-between;
+        align-items: flex-start;
+        gap: 12px;
+        padding-block-end: 16px;
+        border-block-end: 1px solid var(--border-muted);
+      }
+
+      .detail-header h1 {
+        margin: 0;
+        font-size: 20px;
+        font-weight: 600;
+        letter-spacing: -0.015em;
+        color: var(--ink);
+      }
+
+      .meta-strip {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 6px 14px;
+        margin-block-start: 6px;
+        font-size: 12.5px;
+        color: var(--ink-secondary);
+      }
+
+      .mono { font-family: var(--font-mono); font-size: 12px; }
+
+      .section-label {
+        font-size: 12px;
+        font-weight: 600;
+        color: var(--ink-secondary);
+        text-transform: uppercase;
+        letter-spacing: 0.04em;
+        margin-block-end: 8px;
+      }
+
+      /* Clean Stage Track (A -> K) */
+      .stage-cell {
+        padding: 10px 11px;
+        border-radius: var(--radius);
+        border: 1px solid var(--border);
+        background: var(--bg-canvas);
+        cursor: pointer;
+        display: flex;
+        flex-direction: column;
+        justify-content: space-between;
+        gap: 6px;
+        min-block-size: 80px;
+        transition: border-color 120ms ease, background-color 120ms ease;
+      }
+
+      .stage-cell:hover { background: var(--bg-subtle); }
+      .stage-cell.inspected { border-color: var(--primary); box-shadow: inset 0 0 0 1px var(--primary); }
+
+      .stage-cell.st-COMPLETED { border-block-start: 3px solid var(--success); }
+      .stage-cell.st-WAITING_GATE { border-block-start: 3px solid var(--warn); background: #fffdf2; }
+      .stage-cell.st-RUNNING { border-block-start: 3px solid var(--primary); background: #f8fbff; }
+      .stage-cell.st-LOOPED { border-block-start: 3px solid var(--loop); }
+      .stage-cell.st-PENDING { background: var(--bg-subtle); border-color: var(--border-muted); }
+
+      .stage-top {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 4px;
+      }
+
+      .stage-id {
+        font-family: var(--font-mono);
+        font-size: 11px;
+        font-weight: 600;
+        color: var(--ink-secondary);
+      }
+
+      .stage-name {
+        font-size: 12.5px;
+        font-weight: 600;
+        color: var(--ink);
+        line-height: 1.3;
+      }
+
+      .stage-cell.st-PENDING .stage-name { color: var(--ink-secondary); font-weight: 500; }
+
+      .stage-foot {
+        display: flex;
+        align-items: center;
+        gap: 5px;
+        font-size: 11px;
+        color: var(--ink-secondary);
+      }
+
+      /* Human Gate Approval Callout */
+      .gate-callout {
+        padding: 14px 16px;
+        border-radius: var(--radius);
+        border: 1px solid var(--warn-border);
+        border-inline-start: 4px solid var(--warn);
+        background: #fffdf2;
+        display: grid;
+        gap: 10px;
+      }
+
+      .gate-head {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 8px;
+        font-size: 13.5px;
+      }
+
+      .gate-repo-list {
+        display: grid;
+        gap: 6px;
+      }
+
+      .gate-repo-row {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        padding: 7px 10px;
+        border-radius: var(--radius);
+        background: var(--bg-canvas);
+        border: 1px solid var(--border-muted);
+      }
+
+      .gate-actions {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 8px;
+        align-items: center;
+      }
+
+      .input-text {
+        padding: 6px 10px;
+        block-size: 32px;
+        border-radius: var(--radius);
+        border: 1px solid var(--border);
+        background: var(--bg-canvas);
+        color: var(--ink);
+        font: 400 13px var(--font-sans);
+      }
+
+      .input-text:focus, select:focus {
+        outline: 2px solid rgba(9, 105, 218, 0.25);
+        border-color: var(--primary);
+      }
+
+      /* Underline Tabs */
+      .tablist {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 4px;
+        border-block-end: 1px solid var(--border);
+      }
+
+      .tab-btn {
+        position: relative;
+        padding: 9px 12px;
+        border: none;
+        background: transparent;
+        color: var(--ink-secondary);
+        font: 500 13px var(--font-sans);
+        cursor: pointer;
+      }
+
+      .tab-btn:hover { color: var(--ink); }
+
+      .tab-btn[aria-selected="true"] {
+        color: var(--ink);
+        font-weight: 600;
+      }
+
+      .tab-btn[aria-selected="true"]::after {
+        content: "";
+        position: absolute;
+        inset-inline: 0;
+        inset-block-end: -1px;
+        block-size: 2px;
+        background: var(--primary);
+      }
+
+      .tab-count {
+        margin-inline-start: 5px;
+        padding: 1px 6px;
+        border-radius: 10px;
+        background: var(--bg-subtle);
+        border: 1px solid var(--border-muted);
+        font-size: 11px;
+        color: var(--ink-secondary);
+      }
+
+      .panel-body { padding-block-start: 14px; }
+
+      /* Clean Tables for Child Workflows, Audit Trail, Events */
+      .data-table {
+        inline-size: 100%;
+        border-collapse: collapse;
+        font-size: 13px;
+        border: 1px solid var(--border);
+        border-radius: var(--radius);
+        overflow: hidden;
+      }
+
+      .data-table th, .data-table td {
+        padding: 8px 12px;
+        text-align: start;
+        border-block-end: 1px solid var(--border-muted);
+        vertical-align: top;
+      }
+
+      .data-table th {
+        background: var(--bg-subtle);
+        font-size: 11.5px;
+        font-weight: 600;
+        color: var(--ink-secondary);
+        text-transform: uppercase;
+        letter-spacing: 0.03em;
+      }
+
+      .data-table tr:last-child td { border-block-end: none; }
+
+      .table-scroll {
+        max-block-size: 360px;
+        overflow-y: auto;
+        border: 1px solid var(--border);
+        border-radius: var(--radius);
+      }
+      .table-scroll .data-table { border: none; border-radius: 0; }
+
+      pre.code-block {
+        margin: 0;
+        padding: 12px 14px;
+        background: var(--bg-code);
+        border: 1px solid var(--border);
+        border-radius: var(--radius);
+        font-family: var(--font-mono);
+        font-size: 12px;
+        color: var(--ink);
+        overflow-x: auto;
+        max-block-size: 320px;
+      }
+
+      .artifact-caption {
+        margin-block-end: 8px;
+        font-size: 13px;
+        color: var(--ink-secondary);
+      }
+      .artifact-caption strong { color: var(--ink); }
+
+      .doc-preview {
+        margin-block-end: 12px;
+        padding: 14px 16px;
+        border: 1px solid var(--border);
+        border-radius: var(--radius);
+        background: var(--bg-canvas);
+        font-family: var(--font-mono);
+        font-size: 12.2px;
+        line-height: 1.55;
+        white-space: pre-wrap;
+        color: var(--ink);
+        max-block-size: 460px;
+        overflow-y: auto;
+        overscroll-behavior: contain;
+      }
+
+      .repo-pill-bar {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 6px;
+        margin-block-end: 12px;
+        padding-block-end: 10px;
+        border-block-end: 1px solid var(--border-muted);
+      }
+
+      .repo-pill {
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        padding: 5px 10px;
+        border-radius: 16px;
+        border: 1px solid var(--border);
+        background: var(--bg-subtle);
+        color: var(--ink);
+        font: 500 12px var(--font-mono);
+        cursor: pointer;
+        transition: background-color 120ms ease, border-color 120ms ease;
+      }
+
+      .repo-pill:hover { background: var(--bg-hover); }
+      .repo-pill.active {
+        background: var(--primary-subtle);
+        border-color: var(--primary);
+        color: var(--primary);
+        font-weight: 600;
+      }
+
+      .spec-card-head {
+        display: flex;
+        flex-wrap: wrap;
+        justify-content: space-between;
+        align-items: center;
+        gap: 8px;
+        margin-block-end: 6px;
+        padding: 8px 12px;
+        border: 1px solid var(--border);
+        border-block-end: none;
+        border-radius: var(--radius) var(--radius) 0 0;
+        background: var(--bg-subtle);
+        font-size: 12.5px;
+      }
+
+      .spec-card-head + .doc-preview {
+        border-radius: 0 0 var(--radius) var(--radius);
+      }
+
+      details.raw-json-details {
+        margin-block-start: 10px;
+      }
+      details.raw-json-details summary {
+        cursor: pointer;
+        font-size: 12px;
+        font-weight: 600;
+        color: var(--ink-secondary);
+        padding-block: 4px;
+        user-select: none;
+      }
+
+      .dropzone {
+        margin-block-start: 12px;
+        padding: 14px;
+        border: 1.5px dashed var(--border);
+        border-radius: var(--radius);
+        background: var(--bg-subtle);
+        text-align: center;
+        cursor: pointer;
+        transition: border-color 120ms ease, background-color 120ms ease;
+      }
+
+      .dropzone:hover, .dropzone.dragover {
+        border-color: var(--primary);
+        background: var(--bg-selected);
+      }
+
+      .dropzone-meta {
+        margin-block-start: 6px;
+        font-size: 12px;
+        color: var(--ink-secondary);
+      }
+
+      /* Modal Dialog */
+      dialog#start-dialog {
+        padding: 20px 22px;
+        border: 1px solid var(--border);
+        border-radius: 8px;
+        background: var(--bg-canvas);
+        color: var(--ink);
+        inline-size: min(520px, 94vw);
+        box-shadow: 0 16px 40px rgba(31, 35, 40, 0.16);
+      }
+
+      dialog#start-dialog::backdrop {
+        background: rgba(31, 35, 40, 0.35);
+      }
+
+      .form-row {
+        display: grid;
+        grid-template-columns: 1fr 1fr;
+        gap: 10px;
+      }
+
+      .field { margin-block-start: 10px; }
+      .field label {
+        display: block;
+        font-size: 12px;
+        font-weight: 600;
+        color: var(--ink);
+        margin-block-end: 4px;
+      }
+      .field input, .field select {
+        inline-size: 100%;
+        padding: 6px 10px;
+        block-size: 34px;
+        border-radius: var(--radius);
+        border: 1px solid var(--border);
+        background: var(--bg-canvas);
+        color: var(--ink);
+        font: 400 13px var(--font-sans);
+      }
+
+      .check-list {
+        margin-block-start: 12px;
+        padding-block-start: 10px;
+        border-block-start: 1px solid var(--border-muted);
+        display: grid;
+        gap: 7px;
+        font-size: 13px;
+      }
+
+      .check-list label {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        cursor: pointer;
+      }
+
+      [hidden] { display: none !important; }
+    }
+  </style>
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand-mark">S</span>
+      <strong>SDD Lifecycle</strong>
+      <span class="brand-sep">/</span>
+      <span class="brand-sub">Spec-Driven Lifecycle</span>
+    </div>
+
+    <div class="topbar-right">
+      <span class="conn-status"><span class="dot dot-ok"></span>SDD WF Orchestrator connected</span>
+      <a id="temporal-ui-btn" href="/temporal-ui/" target="_blank" rel="noopener" class="btn">SDD WF Orchestrator UI &#8599;</a>
+      <button type="button" class="btn btn-primary" id="open-start-btn">New Epic</button>
+    </div>
+  </header>
+
+  <div class="app-shell">
+    <aside class="sidebar">
+      <div class="sidebar-header">
+        <span>Workflows</span>
+        <span id="epic-count">0</span>
+      </div>
+      <div id="epic-list" class="epic-list"></div>
+    </aside>
+
+    <main class="workspace">
+      <div id="empty-state">
+        <h1 style="margin:0 0 6px;font-size:18px;font-weight:600;">No workflow selected</h1>
+        <p style="margin:0;color:var(--ink-secondary);">Click <strong>New Epic</strong> to start an end-to-end Spec-Driven Lifecycle workflow (Phases A–K) on SDD WF Orchestrator.</p>
+      </div>
+
+      <div id="epic-detail" hidden style="display:flex;flex-direction:column;gap:20px;">
+        <!-- Header -->
+        <section class="detail-header">
+          <div>
+            <div style="display:flex;flex-wrap:wrap;align-items:center;gap:8px;">
+              <h1 id="det-title"></h1>
+              <span id="det-status" class="status-tag tag-run"></span>
+            </div>
+            <div id="det-meta" class="meta-strip"></div>
+          </div>
+          <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;">
+            <span id="det-events-count" class="status-tag tag-muted">0 events</span>
+            <a id="det-temporal-link" href="#" target="_blank" rel="noopener" class="btn">SDD WF Orchestrator History &#8599;</a>
+          </div>
+        </section>
+
+        <!-- 11-Phase Stage Track (A-F, G-K) -->
+        <section>
+          <div class="section-label">Lifecycle Stages (A &rarr; K)</div>
+          <div class="stage-row" id="pipe-row-1"></div>
+          <div class="stage-row row-2" id="pipe-row-2"></div>
+        </section>
+
+        <!-- Pending Human Gate Callout -->
+        <section id="gate-banner" class="gate-callout" hidden></section>
+
+        <!-- Traceability Tabs -->
+        <section>
+          <div class="tablist" role="tablist">
+            <button type="button" class="tab-btn" role="tab" data-tab="tab-phase" aria-selected="true">Phase Artifacts</button>
+            <button type="button" class="tab-btn" role="tab" data-tab="tab-children" aria-selected="false">Child Workflows<span class="tab-count" id="cnt-children">0</span></button>
+            <button type="button" class="tab-btn" role="tab" data-tab="tab-timeline" aria-selected="false">Audit Trail<span class="tab-count" id="cnt-timeline">0</span></button>
+            <button type="button" class="tab-btn" role="tab" data-tab="tab-history" aria-selected="false">Orchestrator Events</button>
+          </div>
+
+          <div id="tab-phase" class="panel-body" role="tabpanel">
+            <div id="phase-artifact-head" class="artifact-caption"></div>
+            <div id="phase-doc-viewer" hidden></div>
+            <details id="raw-json-wrap" class="raw-json-details" open>
+              <summary>Raw Phase Artifact JSON</summary>
+              <pre id="out-phase-artifacts" class="code-block" style="margin-block-start:6px;"></pre>
+            </details>
+          </div>
+
+          <div id="tab-children" class="panel-body" role="tabpanel" hidden>
+            <div id="child-table-wrap"></div>
+          </div>
+
+          <div id="tab-timeline" class="panel-body" role="tabpanel" hidden>
+            <div class="table-scroll">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th style="inline-size:95px;">Time</th>
+                    <th style="inline-size:64px;">Phase</th>
+                    <th style="inline-size:165px;">Actor</th>
+                    <th>Event</th>
+                  </tr>
+                </thead>
+                <tbody id="timeline-body"></tbody>
+              </table>
+            </div>
+          </div>
+
+          <div id="tab-history" class="panel-body" role="tabpanel" hidden>
+            <div class="table-scroll">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th style="inline-size:80px;">Event ID</th>
+                    <th style="inline-size:210px;">Timestamp</th>
+                    <th>Orchestrator Event Type</th>
+                  </tr>
+                </thead>
+                <tbody id="history-body"></tbody>
+              </table>
+            </div>
+          </div>
+        </section>
+      </div>
+    </main>
+  </div>
+
+  <!-- Start New Epic Dialog -->
+  <dialog id="start-dialog">
+    <div style="display:flex;justify-content:space-between;align-items:center;padding-block-end:12px;border-block-end:1px solid var(--border-muted);">
+      <strong style="font-size:15px;">Start EpicLifecycleWorkflow</strong>
+      <button type="button" class="btn" id="close-start-btn" style="block-size:28px;padding:0 9px;">Close</button>
+    </div>
+    <form id="start-form">
+      <!-- Epic File Upload Dropzone -->
+      <div class="dropzone" id="epic-dropzone">
+        <input type="file" id="f-file" accept=".md,.txt,.json,.yaml,.yml" hidden>
+        <div style="font-weight:600;font-size:13px;color:var(--ink);">Upload Epic Specification File (.md, .txt, .json, .yaml)</div>
+        <div class="dropzone-meta" id="dropzone-status">
+          Drop file here or click to browse &mdash; auto-populates fields and feeds AWS Kiro across Phases A&ndash;K.
+          <a href="#" id="dl-sample-epic" style="margin-left:6px;">Download sample epic</a>
+        </div>
+      </div>
+
+      <div class="form-row">
+        <div class="field">
+          <label for="f-key">Epic Key</label>
+          <input type="text" id="f-key" value="LIB-205" required>
+        </div>
+        <div class="field">
+          <label for="f-agent">Spec / Code Agent</label>
+          <select id="f-agent">
+            <option value="AWS Kiro" selected>AWS Kiro</option>
+            <option value="Claude Code">Claude Code</option>
+          </select>
+        </div>
+      </div>
+
+      <div class="field">
+        <label for="f-title">Epic Title</label>
+        <input type="text" id="f-title" value="Damaged Book Return Fine &amp; Automatic Quarantine Notification" required>
+      </div>
+
+      <div class="field">
+        <label for="f-goal">Goal / Acceptance Intent</label>
+        <input type="text" id="f-goal" value="Assess damaged-book penalty on loan return, quarantine the book copy, and alert library ops &amp; member.">
+      </div>
+
+      <div class="form-row">
+        <div class="field">
+          <label for="f-owner">Owner</label>
+          <input type="text" id="f-owner" value="anil@platform.dev" required>
+        </div>
+        <div class="field">
+          <label for="f-team">Squad</label>
+          <input type="text" id="f-team" value="Book Lending &amp; Catalog" required>
+        </div>
+      </div>
+
+      <div class="field">
+        <label for="f-gh-org">GitHub Org / Owner</label>
+        <input type="text" id="f-gh-org" value="ajanardhanan">
+      </div>
+      <div style="margin-block-start:8px;padding:8px 10px;border-radius:var(--radius);background:var(--bg-subtle);border:1px solid var(--border-muted);font-size:12px;color:var(--ink-secondary);">
+        <strong>Live GitHub Discovery:</strong> Phase B (RFC) scans live repositories and governance templates under <code>github.com/ajanardhanan</code> (including <code>spec-repo</code>, <code>AGENTS.md</code>, <code>SPECS.md</code>, and <code>drydock.yaml</code>) to discover impacted repos for Gate G1 confirmation.
+      </div>
+
+      <div class="check-list">
+        <label><input type="checkbox" id="f-push-gh"> Push real spec/code branches &amp; open PRs on GitHub</label>
+        <label><input type="checkbox" id="f-schema" checked> Includes DB schema migration (Tier-2 Aurora Fast Clone)</label>
+        <label><input type="checkbox" id="f-build-fail"> Simulate build failure once (Phase F &rarr; E loop)</label>
+        <label><input type="checkbox" id="f-test-fail"> Simulate test failure once (Phase H &rarr; E loop)</label>
+        <label><input type="checkbox" id="f-auto"> Auto-approve human gates G1&ndash;G4</label>
+      </div>
+
+      <div style="display:flex;justify-content:flex-end;gap:8px;margin-block-start:16px;">
+        <button type="button" class="btn" onclick="document.getElementById('start-dialog').close()">Cancel</button>
+        <button type="submit" class="btn btn-primary">Start Workflow</button>
+      </div>
+    </form>
+  </dialog>
+
+  <script>
+    let selectedWfId = null;
+    let selectedRunId = null;
+    let inspectedPhase = null;
+    let autoFollowPhase = true;
+    let lastCurrentPhase = null;
+    let selectedSpecRepo = null;
+    let latestState = null;
+    let lastGateSignature = null;
+    let lastArtifactsSignature = null;
+    let lastChildrenSignature = null;
+    let lastTimelineSignature = null;
+    let lastHistorySignature = null;
+    let temporalUiBase = '/temporal-ui';
+
+    function resetRenderCaches() {
+      lastGateSignature = null;
+      lastArtifactsSignature = null;
+      lastChildrenSignature = null;
+      lastTimelineSignature = null;
+      lastHistorySignature = null;
+    }
+
+    async function api(path, opts = {}) {
+      const res = await fetch(path, { headers: { 'Content-Type': 'application/json' }, ...opts });
+      return res.json();
+    }
+
+    function statusTagHtml(st) {
+      if (!st) return '<span class="status-tag tag-muted">Unknown</span>';
+      if (st.overallStatus === 'COMPLETED') return '<span class="status-tag tag-ok"><span class="dot dot-ok"></span>Completed</span>';
+      if (st.overallStatus === 'WAITING_GATE') return `<span class="status-tag tag-warn"><span class="dot dot-warn"></span>Awaiting ${st.pendingGate}</span>`;
+      return `<span class="status-tag tag-run"><span class="dot dot-run"></span>Phase ${st.currentPhase}</span>`;
+    }
+
+    function phaseDotClass(status) {
+      if (status === 'COMPLETED') return 'dot-ok';
+      if (status === 'WAITING_GATE') return 'dot-warn';
+      if (status === 'RUNNING') return 'dot-run';
+      if (status === 'LOOPED') return 'dot-loop';
+      return 'dot-muted';
+    }
+
+    function phaseStatusLabel(status) {
+      if (status === 'COMPLETED') return 'Done';
+      if (status === 'WAITING_GATE') return 'Waiting gate';
+      if (status === 'RUNNING') return 'In progress';
+      if (status === 'LOOPED') return 'Looped';
+      return 'Pending';
+    }
+
+    async function refreshList() {
+      const data = await api('/api/epics');
+      temporalUiBase = data.temporalUiUrl || temporalUiBase;
+      document.getElementById('temporal-ui-btn').href = temporalUiBase.endsWith('/') ? temporalUiBase : `${temporalUiBase}/`;
+      const epics = data.epics || [];
+      document.getElementById('epic-count').textContent = String(epics.length);
+
+      const listEl = document.getElementById('epic-list');
+      if (!epics.length) {
+        listEl.innerHTML = '<div style="padding:8px 6px;font-size:12.5px;color:var(--ink-secondary);">No epics started yet.</div>';
+        document.getElementById('empty-state').hidden = false;
+        document.getElementById('epic-detail').hidden = true;
+        return;
+      }
+
+      listEl.innerHTML = epics.map((ep) => {
+        const st = ep.state;
+        const isSel = ep.workflowId === selectedWfId && (!selectedRunId || ep.runId === selectedRunId);
+        return `<div class="epic-item ${isSel ? 'selected' : ''}" data-wf="${ep.workflowId}" data-run="${ep.runId}">
+          <div class="epic-item-top">
+            <span class="epic-key">${st ? st.epicKey : ep.workflowId}</span>
+            ${statusTagHtml(st)}
+          </div>
+          <div class="epic-title-sm">${st ? st.title : ep.temporalStatus}</div>
+          <div class="epic-meta-sm">
+            <span>${st ? st.currentPhaseLabel : ep.workflowId}</span>
+            <span>&middot;</span>
+            <span>${st ? st.agent : ''}</span>
+          </div>
+        </div>`;
+      }).join('');
+
+      listEl.querySelectorAll('.epic-item').forEach((el) => {
+        el.addEventListener('click', () => {
+          selectedWfId = el.dataset.wf;
+          selectedRunId = el.dataset.run;
+          inspectedPhase = null;
+          autoFollowPhase = true;
+          lastCurrentPhase = null;
+          selectedSpecRepo = null;
+          resetRenderCaches();
+          refreshDetail();
+        });
+      });
+
+      if (!selectedWfId || !epics.some((e) => e.workflowId === selectedWfId && (!selectedRunId || e.runId === selectedRunId))) {
+        selectedWfId = epics[0].workflowId;
+        selectedRunId = epics[0].runId;
+      }
+      await refreshDetail();
+    }
+
+    async function refreshDetail() {
+      if (!selectedWfId) return;
+      const qs = selectedRunId ? `?runId=${encodeURIComponent(selectedRunId)}` : '';
+      const data = await api(`/api/epics/${encodeURIComponent(selectedWfId)}${qs}`);
+      if (!data.state) return;
+      const st = data.state;
+      latestState = st;
+
+      document.getElementById('empty-state').hidden = true;
+      document.getElementById('epic-detail').hidden = false;
+
+      document.getElementById('det-title').textContent = `${st.epicKey}: ${st.title}`;
+      document.getElementById('det-status').outerHTML = statusTagHtml(st).replace('<span class="status-tag', '<span id="det-status" class="status-tag');
+      document.getElementById('det-meta').innerHTML = `
+        <span><strong>Workflow</strong> <span class="mono">${st.workflowId}</span></span>
+        <span><strong>Agent</strong> ${st.agent}${st.agentBackend ? ` <span class="status-tag tag-muted">${st.agentBackend}</span>` : ''}</span>
+        ${st.epicFileName ? `<span><strong>Epic File</strong> <span class="mono">${st.epicFileName}</span></span>` : ''}
+        <span><strong>Owner</strong> ${st.owner} (${st.team})</span>
+        <span><strong>Repos</strong> <span class="mono">${st.repos && st.repos.length ? st.repos.join(', ') : 'Pending RFC discovery (Phase B)'}</span></span>
+        ${st.sandboxNamespace ? `<span><strong>Namespace</strong> <span class="mono">${st.sandboxNamespace}</span></span>` : ''}
+      `;
+      document.getElementById('det-events-count').textContent = `${data.historyLength} orchestrator events`;
+      document.getElementById('det-temporal-link').href = data.temporalUiLink;
+
+      if (!inspectedPhase || (autoFollowPhase && st.currentPhase !== lastCurrentPhase)) {
+        inspectedPhase = st.currentPhase;
+        selectedSpecRepo = null;
+        lastArtifactsSignature = null;
+      }
+      lastCurrentPhase = st.currentPhase;
+
+      const renderStage = (k) => {
+        const p = st.phases[k];
+        return `<div class="stage-cell st-${p.status} ${inspectedPhase === k ? 'inspected' : ''}" data-phase="${k}">
+          <div class="stage-top">
+            <span class="stage-id">${p.key}</span>
+            <div style="display:flex;gap:4px;align-items:center;">
+              ${p.attempts > 1 ? `<span class="status-tag tag-loop" style="padding:0 5px;">${p.attempts}x</span>` : ''}
+              ${p.gate ? `<span class="status-tag ${p.status === 'WAITING_GATE' ? 'tag-warn' : 'tag-muted'}" style="padding:0 5px;">${p.gate}</span>` : ''}
+            </div>
+          </div>
+          <div class="stage-name">${p.name}</div>
+          <div class="stage-foot">
+            <span class="dot ${phaseDotClass(p.status)}"></span>
+            <span>${phaseStatusLabel(p.status)}</span>
+          </div>
+        </div>`;
+      };
+
+      document.getElementById('pipe-row-1').innerHTML = ['A', 'B', 'C', 'D', 'E', 'F'].map(renderStage).join('');
+      document.getElementById('pipe-row-2').innerHTML = ['G', 'H', 'I', 'J', 'K'].map(renderStage).join('');
+
+      document.querySelectorAll('.stage-cell').forEach((card) => {
+        card.addEventListener('click', () => {
+          inspectedPhase = card.dataset.phase;
+          autoFollowPhase = inspectedPhase === st.currentPhase;
+          selectedSpecRepo = null;
+          lastArtifactsSignature = null;
+          renderPhaseArtifacts(st);
+          document.querySelectorAll('.stage-cell').forEach((c) => c.classList.toggle('inspected', c.dataset.phase === inspectedPhase));
+        });
+      });
+
+      renderGateBanner(st);
+      renderPhaseArtifacts(st);
+      renderChildWorkflows(st);
+      renderTimeline(st);
+      renderRawHistory(data.recentEvents || []);
+    }
+
+    function renderGateBanner(st) {
+      const banner = document.getElementById('gate-banner');
+      if (st.overallStatus !== 'WAITING_GATE' || st.pendingGate === 'NONE') {
+        banner.hidden = true;
+        lastGateSignature = null;
+        return;
+      }
+      banner.hidden = false;
+
+      const sig = `${st.workflowId}:${st.pendingGate}:${(st.repos || []).join(',')}:${(st.pendingRepos || []).join(',')}:${st.pendingGateDetail}`;
+      if (sig === lastGateSignature) return;
+      lastGateSignature = sig;
+
+      let headerAction = '';
+      let bodyHtml = '';
+      if (st.pendingGate === 'G1') {
+        const bArt = (st.phases && st.phases.B && st.phases.B.artifacts) ? st.phases.B.artifacts : {};
+        const impact = Array.isArray(bArt.repoImpactAnalysis) ? bArt.repoImpactAnalysis : [];
+        const scannedCount = Array.isArray(bArt.scannedRepos) ? bArt.scannedRepos.length : 0;
+        const govCount = Array.isArray(bArt.governanceSources) ? bArt.governanceSources.length : 0;
+        const sourceNote = scannedCount
+          ? `<div style="font-size:12px;color:var(--ink-secondary);">Inspected <strong>${scannedCount}</strong> live repos in <a href="https://github.com/${bArt.githubOrg || 'ajanardhanan'}" target="_blank" rel="noopener">github.com/${bArt.githubOrg || 'ajanardhanan'}</a> (${bArt.discoverySource || 'github-live'}) &middot; loaded <strong>${govCount}</strong> governance &amp; repo skill docs (<code>spec-repo</code>, <code>AGENTS.md</code>, <code>SPECS.md</code>, <code>drydock.yaml</code>).</div>`
+          : '';
+        const impactRows = impact.length
+          ? `<div class="gate-repo-list">${impact.map((r) => `
+              <div class="gate-repo-row">
+                <div>
+                  <a class="mono" style="font-weight:600;" href="${r.repoUrl || `https://github.com/${bArt.githubOrg || 'ajanardhanan'}/${r.repo}`}" target="_blank" rel="noopener">${r.repo} &#8599;</a>
+                  <span class="status-tag tag-muted" style="margin-left:6px;">${r.role || r.kind || 'impacted'}</span>
+                  <span class="status-tag tag-muted" style="margin-left:4px;">${r.domain || ''}</span>
+                </div>
+                <div style="font-size:12px;color:var(--ink-secondary);">${r.reason || ''}</div>
+              </div>
+            `).join('')}</div>`
+          : '';
+        bodyHtml = `
+          ${sourceNote}
+          ${impactRows}
+          <div>
+            <label for="gate-confirmed-repos" style="display:block;font-size:12px;font-weight:600;color:var(--ink);margin-block-end:4px;">RFC-discovered repositories (editable before approval)</label>
+            <input type="text" id="gate-confirmed-repos" class="input-text mono" style="inline-size:100%;" value="${(st.repos || []).join(', ')}" placeholder="aws-serverless-books-api-sample, aws-serverless-loans-api-sample">
+          </div>
+          <div class="gate-actions">
+            <input type="text" id="gate-feedback" class="input-text" style="flex:1 1 240px;" placeholder="Optional feedback if requesting RFC changes">
+            <button type="button" class="btn btn-success" onclick="approveRfcG1()">Approve RFC (G1)</button>
+            <button type="button" class="btn btn-danger-outline" onclick="sendGate('rfcDecision', { approved: false, reviewer: 'chief-architect@platform.dev', feedback: document.getElementById('gate-feedback').value || 'Add p99 SLA and SNS zero-draining EARS rule' })">Request Changes</button>
+          </div>
+        `;
+      } else if (st.pendingGate === 'G2') {
+        if (st.pendingRepos.length > 1) {
+          headerAction = `<button type="button" class="btn btn-primary" onclick="approveAllRepos('specDecision', ${JSON.stringify(st.pendingRepos).replace(/"/g, '&quot;')})">Approve All (${st.pendingRepos.length})</button>`;
+        }
+        bodyHtml = `<div class="gate-repo-list">${st.pendingRepos.map((repo) => `
+          <div class="gate-repo-row">
+            <div><span class="mono" style="font-weight:600;">${repo}</span> <span style="font-size:12px;color:var(--ink-secondary);margin-left:6px;">SME / CODEOWNERS spec review pending</span></div>
+            <div style="display:flex;gap:6px;">
+              <button type="button" class="btn" style="block-size:28px;" onclick="focusRepoSpec('${repo}')">Review Spec</button>
+              <button type="button" class="btn btn-success" style="block-size:28px;" onclick="sendGate('specDecision', { repo: '${repo}', approved: true, reviewer: 'codeowner-${repo}@platform.dev' })">Approve</button>
+              <button type="button" class="btn btn-danger-outline" style="block-size:28px;" onclick="sendGate('specDecision', { repo: '${repo}', approved: false, reviewer: 'codeowner-${repo}@platform.dev', feedback: 'Clarify error contract and idempotency rules in design.md' })">Request Changes</button>
+            </div>
+          </div>
+        `).join('')}</div>`;
+      } else if (st.pendingGate === 'G3') {
+        bodyHtml = `<div class="gate-actions">
+          <input type="text" id="gate-feedback" class="input-text" style="flex:1 1 240px;" placeholder="Optional QA note if sending back to Phase E">
+          <button type="button" class="btn btn-success" onclick="sendGate('qaSignOff', { approved: true, reviewer: 'qa-lead@platform.dev' })">Approve QA Sign-Off (G3)</button>
+          <button type="button" class="btn btn-danger-outline" onclick="sendGate('qaSignOff', { approved: false, reviewer: 'qa-lead@platform.dev', feedback: document.getElementById('gate-feedback').value || 'Add duplicate-event negative test' })">Reject to Phase E</button>
+        </div>`;
+      } else if (st.pendingGate === 'G4') {
+        if (st.pendingRepos.length > 1) {
+          headerAction = `<button type="button" class="btn btn-primary" onclick="approveAllRepos('prDecision', ${JSON.stringify(st.pendingRepos).replace(/"/g, '&quot;')})">Approve All PRs (${st.pendingRepos.length})</button>`;
+        }
+        bodyHtml = `<div class="gate-repo-list">${st.pendingRepos.map((repo) => `
+          <div class="gate-repo-row">
+            <div><span class="mono" style="font-weight:600;">${repo}</span> <span style="font-size:12px;color:var(--ink-secondary);margin-left:6px;">AI review passed &middot; CODEOWNERS approval pending</span></div>
+            <div style="display:flex;gap:6px;">
+              <button type="button" class="btn btn-success" style="block-size:28px;" onclick="sendGate('prDecision', { repo: '${repo}', approved: true, reviewer: 'codeowner-${repo}@platform.dev' })">Approve PR</button>
+              <button type="button" class="btn btn-danger-outline" style="block-size:28px;" onclick="sendGate('prDecision', { repo: '${repo}', approved: false, reviewer: 'codeowner-${repo}@platform.dev', feedback: 'Refactor retry handler and re-run F->G->H' })">Request Changes</button>
+            </div>
+          </div>
+        `).join('')}</div>`;
+      }
+
+      banner.innerHTML = `
+        <div class="gate-head" style="justify-content:space-between;">
+          <div style="display:flex;flex-wrap:wrap;align-items:center;gap:8px;">
+            <span class="status-tag tag-warn">Gate ${st.pendingGate} Required</span>
+            <strong>${st.pendingGateDetail}</strong>
+          </div>
+          ${headerAction}
+        </div>
+        ${bodyHtml}
+      `;
+    }
+
+    window.sendGate = async (signal, payload) => {
+      if (!selectedWfId) return;
+      autoFollowPhase = true;
+      await api(`/api/epics/${encodeURIComponent(selectedWfId)}/signal/${encodeURIComponent(signal)}`, {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      });
+      setTimeout(refreshList, 350);
+    };
+
+    window.focusRepoSpec = (repo) => {
+      if (!latestState) return;
+      inspectedPhase = 'C';
+      autoFollowPhase = latestState.currentPhase === 'C';
+      selectedSpecRepo = repo;
+      lastArtifactsSignature = null;
+      // Ensure Phase Artifacts tab is active
+      document.querySelectorAll('.tablist button[role="tab"]').forEach((t) =>
+        t.setAttribute('aria-selected', String(t.dataset.tab === 'tab-phase'))
+      );
+      ['tab-phase', 'tab-children', 'tab-timeline', 'tab-history'].forEach((id) => {
+        document.getElementById(id).hidden = id !== 'tab-phase';
+      });
+      document.querySelectorAll('.stage-cell').forEach((c) => c.classList.toggle('inspected', c.dataset.phase === 'C'));
+      renderPhaseArtifacts(latestState);
+      document.getElementById('tab-phase').scrollIntoView({ behavior: 'smooth', block: 'start' });
+    };
+
+    window.selectSpecRepoPill = (repo) => {
+      selectedSpecRepo = repo || null;
+      lastArtifactsSignature = null;
+      if (latestState) renderPhaseArtifacts(latestState);
+    };
+
+    window.approveRfcG1 = async () => {
+      const raw = document.getElementById('gate-confirmed-repos')?.value || '';
+      const confirmedRepos = raw.split(',').map((s) => s.trim()).filter(Boolean);
+      await window.sendGate('rfcDecision', {
+        approved: true,
+        reviewer: 'chief-architect@platform.dev',
+        confirmedRepos: confirmedRepos.length ? confirmedRepos : undefined,
+      });
+    };
+
+    window.approveAllRepos = async (signal, repos) => {
+      for (const repo of repos) {
+        await window.sendGate(signal, { repo, approved: true, reviewer: `codeowner-${repo}@platform.dev` });
+      }
+    };
+
+    function renderPhaseArtifacts(st) {
+      const p = st.phases[inspectedPhase] || st.phases[st.currentPhase];
+      const art = p.artifacts || {};
+      const sig = JSON.stringify({
+        wf: st.workflowId,
+        phase: p.key,
+        status: p.status,
+        attempts: p.attempts,
+        summary: p.summary,
+        pendingGate: st.pendingGate,
+        pendingRepos: st.pendingRepos,
+        selectedSpecRepo,
+        art,
+      });
+      if (sig === lastArtifactsSignature) return;
+      lastArtifactsSignature = sig;
+
+      document.getElementById('phase-artifact-head').innerHTML =
+        `<strong>Phase ${p.key} &middot; ${p.name}</strong> &mdash; ${phaseStatusLabel(p.status)} (attempts: ${p.attempts})${p.summary ? ` &middot; ${p.summary}` : ''}`;
+
+      const viewer = document.getElementById('phase-doc-viewer');
+      const blocks = [];
+      let repoPillBarHtml = '';
+
+      if (typeof art.rfcMarkdown === 'string') {
+        blocks.push({ label: `RFC Draft (${art.agentBackend || st.agent})`, text: art.rfcMarkdown });
+      }
+      if (art.repos && typeof art.repos === 'object') {
+        const repoNames = Object.keys(art.repos);
+        const hasSpecs = repoNames.some((r) => art.repos[r] && typeof art.repos[r].specMarkdown === 'string');
+
+        if (hasSpecs && repoNames.length > 0) {
+          if (selectedSpecRepo && !repoNames.includes(selectedSpecRepo)) selectedSpecRepo = null;
+          // Default to first pending repo when in Gate G2 so SME sees a focused spec immediately
+          if (!selectedSpecRepo && st.pendingGate === 'G2' && st.pendingRepos.length > 0 && repoNames.includes(st.pendingRepos[0])) {
+            selectedSpecRepo = st.pendingRepos[0];
+          }
+          repoPillBarHtml = `<div class="repo-pill-bar">
+            <button type="button" class="repo-pill ${selectedSpecRepo === null ? 'active' : ''}" onclick="selectSpecRepoPill('')">All Repos (${repoNames.length})</button>
+            ${repoNames.map((r) => {
+              const isPending = st.pendingGate === 'G2' && st.pendingRepos.includes(r);
+              return `<button type="button" class="repo-pill ${selectedSpecRepo === r ? 'active' : ''}" onclick="selectSpecRepoPill('${r}')">
+                <span class="dot ${isPending ? 'dot-warn' : 'dot-ok'}"></span>${r}
+              </button>`;
+            }).join('')}
+          </div>`;
+        }
+
+        const visibleRepos = (hasSpecs && selectedSpecRepo) ? [selectedSpecRepo] : repoNames;
+        for (const repoName of visibleRepos) {
+          const val = art.repos[repoName];
+          if (val && typeof val.specMarkdown === 'string') {
+            const isPendingG2 = st.pendingGate === 'G2' && st.pendingRepos.includes(repoName);
+            blocks.push({
+              repoName,
+              isPendingG2,
+              approvedBy: val.approvedBy,
+              revisions: val.revisions || 1,
+              label: `${repoName} — Detailed Repo Spec (v${val.revisions || 1})`,
+              text: val.specMarkdown,
+              url: val.realGitHubPr ? val.specPrUrl : (val.repoUrl || `https://github.com/${st.githubOrg || 'ajanardhanan'}/${repoName}`),
+              urlLabel: val.realGitHubPr ? 'Open Spec PR' : 'Open Repo on GitHub',
+            });
+          }
+          if (val && typeof val.generatedCode === 'string') {
+            blocks.push({
+              label: `${repoName} — Generated Code (${val.branch}${val.pushedToGitHub ? ' · Pushed to GitHub' : ''})`,
+              text: val.generatedCode,
+              url: val.branchUrl || null,
+              urlLabel: 'Open Branch on GitHub',
+            });
+          }
+        }
+      }
+      if (art.reviews && typeof art.reviews === 'object') {
+        for (const [repoName, rev] of Object.entries(art.reviews)) {
+          if (rev && typeof rev.aiReviewMarkdown === 'string') {
+            blocks.push({
+              label: `${repoName} — AI PR Review (PR #${rev.prNumber}${rev.realGitHubPr ? ' · Live on GitHub' : ''})`,
+              text: rev.aiReviewMarkdown,
+              url: rev.prUrl || null,
+              urlLabel: 'Open PR on GitHub',
+            });
+          }
+        }
+      }
+
+      const rawDetails = document.getElementById('raw-json-wrap');
+      if (blocks.length) {
+        viewer.hidden = false;
+        rawDetails.open = false;
+        viewer.innerHTML = repoPillBarHtml + blocks.map((b) => `
+          <div style="margin-block-end:12px;">
+            <div class="spec-card-head">
+              <div style="display:flex;flex-wrap:wrap;align-items:center;gap:8px;">
+                <strong>${b.label}</strong>
+                ${b.isPendingG2 ? '<span class="status-tag tag-warn">Pending SME Approval (G2)</span>' : (b.approvedBy && !String(b.approvedBy).startsWith('Pending') ? `<span class="status-tag tag-ok">Approved &middot; ${b.approvedBy}</span>` : '')}
+              </div>
+              <div style="display:flex;flex-wrap:wrap;align-items:center;gap:6px;">
+                ${b.url ? `<a href="${b.url}" target="_blank" rel="noopener" style="font-size:12px;margin-right:4px;">${b.urlLabel || 'Open on GitHub'} &#8599;</a>` : ''}
+                ${b.isPendingG2 ? `
+                  <button type="button" class="btn btn-success" style="block-size:26px;font-size:12px;" onclick="sendGate('specDecision', { repo: '${b.repoName}', approved: true, reviewer: 'codeowner-${b.repoName}@platform.dev' })">Approve Spec</button>
+                  <button type="button" class="btn btn-danger-outline" style="block-size:26px;font-size:12px;" onclick="sendGate('specDecision', { repo: '${b.repoName}', approved: false, reviewer: 'codeowner-${b.repoName}@platform.dev', feedback: 'Clarify error contract and idempotency rules in design.md' })">Request Changes</button>
+                ` : ''}
+              </div>
+            </div>
+            <div class="doc-preview"></div>
+          </div>
+        `).join('');
+        viewer.querySelectorAll('.doc-preview').forEach((el, idx) => { el.textContent = blocks[idx].text; });
+      } else {
+        viewer.hidden = true;
+        viewer.innerHTML = '';
+        rawDetails.open = true;
+      }
+
+      document.getElementById('out-phase-artifacts').textContent = JSON.stringify(
+        p.artifacts || { status: p.status, startedAt: p.startedAt || null, completedAt: p.completedAt || null },
+        null,
+        2
+      );
+    }
+
+    function renderChildWorkflows(st) {
+      document.getElementById('cnt-children').textContent = String(st.childWorkflows.length);
+      const sig = JSON.stringify(st.childWorkflows);
+      if (sig === lastChildrenSignature) return;
+      lastChildrenSignature = sig;
+      const wrap = document.getElementById('child-table-wrap');
+      if (!st.childWorkflows.length) {
+        wrap.innerHTML = '<div style="font-size:13px;color:var(--ink-secondary);">No child workflows spawned yet.</div>';
+        return;
+      }
+      wrap.innerHTML = `<table class="data-table">
+        <thead>
+          <tr>
+            <th>Workflow Type</th>
+            <th>Workflow ID</th>
+            <th>Repository</th>
+            <th>Status</th>
+            <th>SDD WF Orchestrator</th>
+          </tr>
+        </thead>
+        <tbody>
+          ${st.childWorkflows.map((c) => `
+            <tr>
+              <td><strong>${c.kind}</strong></td>
+              <td class="mono">${c.workflowId}</td>
+              <td class="mono">${c.repo || '&mdash;'}</td>
+              <td><span class="status-tag ${c.status === 'COMPLETED' ? 'tag-ok' : c.status === 'WAITING_GATE' ? 'tag-warn' : c.status === 'CHANGES_REQUESTED' ? 'tag-loop' : 'tag-run'}">${c.status}</span></td>
+              <td><a href="${temporalUiBase}/namespaces/default/workflows/${encodeURIComponent(c.workflowId)}" target="_blank" rel="noopener">Open History &#8599;</a></td>
+            </tr>
+          `).join('')}
+        </tbody>
+      </table>`;
+    }
+
+    function renderTimeline(st) {
+      document.getElementById('cnt-timeline').textContent = String(st.timeline.length);
+      const sig = `${st.workflowId}:${st.timeline.length}:${st.timeline[st.timeline.length - 1]?.timestamp || ''}`;
+      if (sig === lastTimelineSignature) return;
+      lastTimelineSignature = sig;
+      document.getElementById('timeline-body').innerHTML = [...st.timeline].reverse().map((ev) => {
+        const actor = ev.actor === 'Temporal' ? 'SDD WF Orchestrator' : ev.actor === 'Temporal Timer' ? 'SDD WF Orchestrator Timer' : ev.actor;
+        return `
+        <tr>
+          <td class="mono" style="color:var(--ink-secondary);">${new Date(ev.timestamp).toLocaleTimeString()}</td>
+          <td><span class="status-tag tag-muted">${ev.phase}</span></td>
+          <td style="font-weight:500;">${actor}</td>
+          <td>${ev.message}</td>
+        </tr>
+      `;
+      }).join('');
+    }
+
+    function renderRawHistory(events) {
+      const sig = `${selectedWfId}:${events.length}:${events[events.length - 1]?.eventId || ''}`;
+      if (sig === lastHistorySignature) return;
+      lastHistorySignature = sig;
+      document.getElementById('history-body').innerHTML = [...events].reverse().map((ev) => `
+        <tr>
+          <td class="mono">${ev.eventId}</td>
+          <td class="mono" style="color:var(--ink-secondary);">${ev.eventTime ? new Date(ev.eventTime).toLocaleTimeString() : '&mdash;'}</td>
+          <td class="mono">${ev.eventType}</td>
+        </tr>
+      `).join('');
+    }
+
+    document.querySelectorAll('.tablist button[role="tab"]').forEach((tab) => {
+      tab.addEventListener('click', () => {
+        document.querySelectorAll('.tablist button[role="tab"]').forEach((t) => t.setAttribute('aria-selected', String(t === tab)));
+        ['tab-phase', 'tab-children', 'tab-timeline', 'tab-history'].forEach((id) => {
+          document.getElementById(id).hidden = id !== tab.dataset.tab;
+        });
+      });
+    });
+
+    let uploadedEpicFileName = null;
+    let uploadedEpicDocument = null;
+
+    function parseUploadedEpic(fileName, content) {
+      uploadedEpicFileName = fileName;
+      uploadedEpicDocument = content;
+
+      // Try JSON first
+      if (fileName.toLowerCase().endsWith('.json')) {
+        try {
+          const j = JSON.parse(content);
+          if (j.epicKey) document.getElementById('f-key').value = j.epicKey;
+          if (j.title) document.getElementById('f-title').value = j.title;
+          if (j.goal) document.getElementById('f-goal').value = j.goal;
+          if (j.owner) document.getElementById('f-owner').value = j.owner;
+          if (j.team) document.getElementById('f-team').value = j.team;
+          if (j.githubOrg) document.getElementById('f-gh-org').value = j.githubOrg;
+        } catch { /* treat as plain text */ }
+      } else {
+        // Parse Markdown / YAML / plain-text epic headers
+        const keyMatch = content.match(/(?:epic[_\s-]?key|key)\s*[:=]\s*([A-Z]+-\d+)/i) || content.match(/\b([A-Z]{2,10}-\d{2,6})\b/);
+        const titleMatch = content.match(/(?:^|\n)(?:title\s*[:=]\s*|#\s+(?:[A-Z]+-\d+\s*[:—-]\s*)?)(.+)/i);
+        const goalMatch = content.match(/(?:goal|objective|summary)\s*[:=]\s*(.+)/i);
+        const ownerMatch = content.match(/owner\s*[:=]\s*([^\n\r,]+)/i);
+        const teamMatch = content.match(/(?:team|squad)\s*[:=]\s*([^\n\r]+)/i);
+
+        if (keyMatch) document.getElementById('f-key').value = keyMatch[1].trim().toUpperCase();
+        if (titleMatch) document.getElementById('f-title').value = titleMatch[1].trim().replace(/^#+\s*/, '');
+        if (goalMatch) document.getElementById('f-goal').value = goalMatch[1].trim();
+        if (ownerMatch) document.getElementById('f-owner').value = ownerMatch[1].trim();
+        if (teamMatch) document.getElementById('f-team').value = teamMatch[1].trim();
+      }
+
+      const kb = (new Blob([content]).size / 1024).toFixed(1);
+      document.getElementById('dropzone-status').innerHTML =
+        `<strong style="color:var(--success);">Loaded ${fileName}</strong> (${kb} KB) &mdash; fields populated. <a href="#" id="clear-epic-file">Clear</a>`;
+      document.getElementById('clear-epic-file').addEventListener('click', (ev) => {
+        ev.preventDefault();
+        ev.stopPropagation();
+        uploadedEpicFileName = null;
+        uploadedEpicDocument = null;
+        document.getElementById('f-file').value = '';
+        document.getElementById('dropzone-status').innerHTML =
+          'Drop file here or click to browse &mdash; auto-populates fields and feeds AWS Kiro across Phases A&ndash;K.';
+      });
+    }
+
+    const dropzone = document.getElementById('epic-dropzone');
+    const fileInput = document.getElementById('f-file');
+    dropzone.addEventListener('click', (e) => {
+      if (e.target.id === 'dl-sample-epic' || e.target.id === 'clear-epic-file') return;
+      fileInput.click();
+    });
+    dropzone.addEventListener('dragover', (e) => { e.preventDefault(); dropzone.classList.add('dragover'); });
+    dropzone.addEventListener('dragleave', () => dropzone.classList.remove('dragover'));
+    dropzone.addEventListener('drop', (e) => {
+      e.preventDefault();
+      dropzone.classList.remove('dragover');
+      const file = e.dataTransfer?.files?.[0];
+      if (file) file.text().then((txt) => parseUploadedEpic(file.name, txt));
+    });
+    fileInput.addEventListener('change', () => {
+      const file = fileInput.files?.[0];
+      if (file) file.text().then((txt) => parseUploadedEpic(file.name, txt));
+    });
+
+    document.getElementById('dl-sample-epic').addEventListener('click', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      const sample = `# LIB-210: ISBN Duplicate Prevention & Damaged Copy Auto-Quarantine\n\nEpic Key: LIB-210\nOwner: anil@platform.dev\nTeam: Book Catalog & Lending Squad\nGoal: Reject duplicate ISBN entries in the book catalog, quarantine damaged returned books from active loans, assess a $15 damage fine, and alert library ops & the borrower.\n\n## Acceptance Criteria (EARS)\n- WHEN a librarian registers a book with an existing ISBN, the books service SHALL reject duplicates with HTTP 409.\n- WHEN a loan is returned marked DAMAGED in sandbox pr-210, loans service SHALL trigger book quarantine and publish FineAssessed preserving sandbox_id.\n- WHILE sandbox pr-210 runs, baseline SQS workers SHALL NOT drain any pr-210 fine or notification events.\n- p99 API latency SHALL remain under 120ms under k6 load validation.\n`;
+      const blob = new Blob([sample], { type: 'text/markdown;charset=utf-8' });
+      const url = URL.createObjectURL(blob);
+      const a = Object.assign(document.createElement('a'), { href: url, download: 'epic-LIB-210.md' });
+      a.click();
+      URL.revokeObjectURL(url);
+    });
+
+    const dlg = document.getElementById('start-dialog');
+    document.getElementById('open-start-btn').addEventListener('click', () => dlg.showModal());
+    document.getElementById('close-start-btn').addEventListener('click', () => dlg.close());
+
+    document.getElementById('start-form').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const res = await api('/api/epics', {
+        method: 'POST',
+        body: JSON.stringify({
+          epicKey: document.getElementById('f-key').value.trim(),
+          title: document.getElementById('f-title').value.trim(),
+          goal: document.getElementById('f-goal').value.trim(),
+          owner: document.getElementById('f-owner').value.trim(),
+          team: document.getElementById('f-team').value.trim(),
+          agent: document.getElementById('f-agent').value,
+          githubOrg: document.getElementById('f-gh-org').value.trim(),
+          pushToGitHub: document.getElementById('f-push-gh').checked,
+          epicFileName: uploadedEpicFileName || undefined,
+          epicDocument: uploadedEpicDocument || undefined,
+          hasSchemaMigration: document.getElementById('f-schema').checked,
+          simulateBuildFailureOnce: document.getElementById('f-build-fail').checked,
+          simulateTestFailureOnce: document.getElementById('f-test-fail').checked,
+          autoApproveGates: document.getElementById('f-auto').checked,
+        }),
+      });
+      selectedWfId = res.workflowId;
+      selectedRunId = res.runId || null;
+      inspectedPhase = null;
+      autoFollowPhase = true;
+      lastCurrentPhase = null;
+      selectedSpecRepo = null;
+      resetRenderCaches();
+      dlg.close();
+      await refreshList();
+    });
+
+    refreshList();
+    setInterval(refreshList, 1500);
+  </script>
+</body>
+</html>
