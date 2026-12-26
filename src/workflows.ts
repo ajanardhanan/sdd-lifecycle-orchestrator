@@ -661,9 +661,12 @@ export async function EpicLifecycleWorkflow(initialInput: EpicIntakeInput): Prom
     startPhase('H', `Executing real node --test suites + live DryDock isolation verification (attempt #${state.testAttempt})`);
     const testRun = await acts.runSandboxTestSuite({
       epicKey: input.epicKey,
+      title: input.title,
       namespace: sandbox.namespace,
       drydockSandboxId: sandbox.drydockSandboxId,
       githubOrg: state.githubOrg,
+      pushToGitHub: state.pushToGitHub,
+      branches,
       repos: targetRepos,
       attempt: state.testAttempt,
       epicDocument: input.epicDocument,
@@ -807,6 +810,7 @@ export async function EpicLifecycleWorkflow(initialInput: EpicIntakeInput): Prom
     prNumbers: latestPrNumbers,
     branches,
     realGitHubPrs,
+    drydockSandboxId: sandbox.drydockSandboxId,
     githubOrg: state.githubOrg,
     pushToGitHub: state.pushToGitHub,
   });

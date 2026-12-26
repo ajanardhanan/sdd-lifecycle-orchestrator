@@ -27,28 +27,32 @@ export interface RepoFileChange {
 function getRepoRealTargets(repo: string, slug: string): {
   codePath: string;
   testPath: string;
+  resultPath: string;
   importFromTest: string;
   existingTestPath?: string;
 } {
   if (repo === 'aws-serverless-books-api-sample') {
     return {
       codePath: 'src/books/create/isbn.ts',
-      testPath: `src/books/create/tests/${slug}.test.ts`,
+      testPath: `src/books/create/tests/${slug}.component.test.ts`,
+      resultPath: `test-results/${slug}/component-test-results.md`,
       importFromTest: '../isbn.ts',
     };
   }
   if (repo === 'aws-serverless-loans-api-sample') {
     return {
       codePath: 'src/handlers/eligibility.ts',
-      testPath: `tests/${slug}.test.ts`,
-      importFromTest: '../src/handlers/eligibility.ts',
+      testPath: `tests/component/${slug}.component.test.ts`,
+      resultPath: `test-results/${slug}/component-test-results.md`,
+      importFromTest: '../../src/handlers/eligibility.ts',
     };
   }
   // members-api, fines-worker, notifications-worker (all have src/index.ts + tests/service.test.ts)
   return {
     codePath: 'src/index.ts',
-    testPath: `tests/${slug}.test.ts`,
-    importFromTest: '../src/index.ts',
+    testPath: `tests/component/${slug}.component.test.ts`,
+    resultPath: `test-results/${slug}/component-test-results.md`,
+    importFromTest: '../../src/index.ts',
     existingTestPath: 'tests/service.test.ts',
   };
 }
@@ -1440,13 +1444,16 @@ export async function planAndDeploySandbox(params: {
 }
 
 // =============================================================================
-// PHASE H: REAL REPO TEST EXECUTION (EXISTING + NEW TESTS) + LIVE DRYDOCK VERIFY · G3
+// PHASE H: REAL COMPONENT TESTS + E2E INTEGRATION TESTS + GITHUB RESULTS + DRYDOCK VERIFY · G3
 // =============================================================================
 export async function runSandboxTestSuite(params: {
   epicKey: string;
+  title?: string;
   namespace: string;
   drydockSandboxId?: string;
   githubOrg?: string;
+  pushToGitHub?: boolean;
+  branches?: Record<string, string>;
   repos: string[];
   attempt: number;
   epicDocument?: string;
@@ -1456,6 +1463,8 @@ export async function runSandboxTestSuite(params: {
 }) {
   const org = params.githubOrg ?? process.env.GITHUB_ORG ?? 'ajanardhanan';
   const slug = params.epicKey.toLowerCase().replace(/[^a-z0-9-]/g, '-');
+  const sandboxId = params.drydockSandboxId ?? slug;
+  const executedAt = new Date().toISOString();
 
   if (params.simulateFailureOnce && params.attempt === 1) {
     return {
@@ -1465,7 +1474,7 @@ export async function runSandboxTestSuite(params: {
       classification: 'CONTRACT_REGRESSION',
       failureDetail: `Acceptance test failed in ${params.repos[0]}: SNS attribute sandbox_id not propagated on retry path`,
       testCases: [
-        { repo: params.repos[0], suite: 'contract', name: 'SNS sandbox_id propagation on retry path', status: 'FAIL' as const, durationMs: 42 },
+        { repo: params.repos[0], suite: 'E2E Integration', name: 'SNS sandbox_id propagation on retry path', status: 'FAIL' as const, durationMs: 42 },
       ],
       testRunnerOutput: `✖ ${params.repos[0]} :: SNS sandbox_id propagation on retry path (42ms)\n  AssertionError: expected sandbox_id attribute on retry event`,
       totalTestsPassed: 0,
@@ -1475,16 +1484,35 @@ export async function runSandboxTestSuite(params: {
   }
 
   const testCases: Array<{ repo: string; suite: string; name: string; status: 'PASS' | 'FAIL'; durationMs: number }> = [];
+  const componentTests: Array<{
+    repo: string;
+    testFilePath: string;
+    testFileUrl: string;
+    resultFilePath: string;
+    resultFileUrl: string;
+    checkedInToGitHub: boolean;
+    passed: number;
+    failed: number;
+    durationMs: number;
+    cases: Array<{ name: string; suite: string; status: 'PASS' | 'FAIL'; durationMs: number }>;
+  }> = [];
   const runnerChunks: string[] = [];
   let totalPassed = 0;
   let totalFailed = 0;
 
-  // 1. Shallow-clone each repo, apply real modified files, and execute BOTH existing regression tests + new epic tests via Node 24 native `node --test`!
+  // 1. Execute REAL Component Tests per repo (existing regression + new component tests) & check in component-test-results.md!
   for (const repo of params.repos) {
-    Context.current().heartbeat({ suite: `node:test (${repo})` });
+    Context.current().heartbeat({ suite: `Component Tests (${repo})` });
     const targets = getRepoRealTargets(repo, slug);
+    const branch = params.branches?.[repo] ?? `epic/${slug}-${repo}`;
     const code = params.generatedCodeByRepo?.[repo];
     const testCode = params.generatedTestsByRepo?.[repo];
+    const repoCases: Array<{ name: string; suite: string; status: 'PASS' | 'FAIL'; durationMs: number }> = [];
+    let repoPassed = 0;
+    let repoFailed = 0;
+    let repoElapsed = 0;
+    let repoRawOut = '';
+
     if (code && testCode) {
       const cloned = await cloneRepoAndApplyChanges({
         org,
@@ -1517,57 +1545,328 @@ export async function runSandboxTestSuite(params: {
           stdout = String(err?.stdout ?? '');
           stderr = String(err?.stderr ?? err?.message ?? '');
         }
-        const elapsed = Date.now() - t0;
+        repoElapsed = Date.now() - t0;
         const ranList = testFilesToRun.map((p) => p.replace(cloned.workDir, '').replace(/^[\\/]/, '')).join(' + ');
-        runnerChunks.push(`=== ${repo} :: node --test ${ranList} (${elapsed}ms) ===\n${stdout.trim()}${stderr.trim() ? `\n${stderr.trim()}` : ''}`);
+        repoRawOut = `${stdout.trim()}${stderr.trim() ? `\n${stderr.trim()}` : ''}`;
+        runnerChunks.push(`=== [COMPONENT] ${repo} :: node --test ${ranList} (${repoElapsed}ms) ===\n${repoRawOut}`);
 
         const lines = stdout.split(/\r?\n/);
-        let parsedInRepo = 0;
         for (const line of lines) {
-          // Match individual test lines (indented ✔ / ✖ inside describe blocks, skip top-level suite summary lines)
           const passMatch = line.match(/^\s{2,}[✔✓]\s+(.+?)\s+\(([\d.]+)ms\)$/);
           const failMatch = line.match(/^\s{2,}[✖×]\s+(.+?)\s+\(([\d.]+)ms\)$/);
           if (passMatch) {
-            parsedInRepo++;
+            repoPassed++;
             totalPassed++;
             const isNewEars = /^R-[A-Z0-9-]+:/.test(passMatch[1].trim());
-            testCases.push({
-              repo,
-              suite: isNewEars ? 'New Epic EARS (node --test)' : 'Existing Repo Regression',
+            const item = {
+              suite: isNewEars ? 'Component Test (node --test)' : 'Existing Repo Regression',
               name: passMatch[1].trim(),
-              status: 'PASS',
+              status: 'PASS' as const,
               durationMs: Math.round(Number(passMatch[2])),
-            });
+            };
+            repoCases.push(item);
+            testCases.push({ repo, ...item });
           } else if (failMatch) {
-            parsedInRepo++;
+            repoFailed++;
             totalFailed++;
             const isNewEars = /^R-[A-Z0-9-]+:/.test(failMatch[1].trim());
-            testCases.push({
-              repo,
-              suite: isNewEars ? 'New Epic EARS (node --test)' : 'Existing Repo Regression',
+            const item = {
+              suite: isNewEars ? 'Component Test (node --test)' : 'Existing Repo Regression',
               name: failMatch[1].trim(),
-              status: 'FAIL',
+              status: 'FAIL' as const,
               durationMs: Math.round(Number(failMatch[2])),
-            });
+            };
+            repoCases.push(item);
+            testCases.push({ repo, ...item });
           }
         }
-        if (parsedInRepo === 0) {
-          if (runOk) {
-            totalPassed++;
-            testCases.push({ repo, suite: 'Repo Test Suite (node --test)', name: `${repo}: ${ranList}`, status: 'PASS', durationMs: elapsed });
-          } else {
-            totalFailed++;
-            testCases.push({ repo, suite: 'Repo Test Suite (node --test)', name: `${repo}: ${ranList}`, status: 'FAIL', durationMs: elapsed });
-          }
+        if (repoCases.length === 0) {
+          const item = {
+            suite: 'Component Test (node --test)',
+            name: `${repo}: ${ranList}`,
+            status: (runOk ? 'PASS' : 'FAIL') as 'PASS' | 'FAIL',
+            durationMs: repoElapsed,
+          };
+          if (runOk) { repoPassed++; totalPassed++; } else { repoFailed++; totalFailed++; }
+          repoCases.push(item);
+          testCases.push({ repo, ...item });
         }
       } finally {
         rmSync(cloned.workDir, { recursive: true, force: true });
       }
     }
+
+    // Build auditable Markdown component test run report & check it into the repo's PR branch!
+    const componentReportMd = [
+      `# Component Test Run Results — ${params.epicKey} (${repo})`,
+      ``,
+      `| Field | Value |`,
+      `|---|---|`,
+      `| **Epic** | \`${params.epicKey}\` — ${params.title ?? params.epicKey} |`,
+      `| **Repository** | \`${org}/${repo}\` |`,
+      `| **Source Modified** | \`${targets.codePath}\` |`,
+      `| **Component Test File** | \`${targets.testPath}\` |`,
+      `| **DryDock Sandbox** | \`${sandboxId}\` (${DRYDOCK_URL}) |`,
+      `| **Executed At** | ${executedAt} |`,
+      `| **Result** | **${repoPassed} Passed / ${repoFailed} Failed** (${repoElapsed}ms) |`,
+      ``,
+      `## Executed Test Cases`,
+      `| Suite | Test Case | Status | Duration |`,
+      `|---|---|---|---|`,
+      ...repoCases.map((c) => `| ${c.suite} | ${c.name} | **${c.status}** | ${c.durationMs}ms |`),
+      ``,
+      `## Raw \`node --test\` Runner Output`,
+      '```text',
+      repoRawOut || '(no output)',
+      '```',
+    ].join('\n');
+
+    let checkedIn = false;
+    let refForLinks = 'main';
+    if (params.pushToGitHub) {
+      const pushRes = await pushFilesToBranch({
+        owner: org,
+        repo,
+        branch,
+        commitMessage: `test(${params.epicKey}): check in component test run results (${repoPassed} passed, ${repoFailed} failed)`,
+        files: [{ path: targets.resultPath, content: componentReportMd }],
+      });
+      checkedIn = pushRes.pushed;
+      if (checkedIn) refForLinks = branch;
+    }
+
+    componentTests.push({
+      repo,
+      testFilePath: targets.testPath,
+      testFileUrl: `https://github.com/${org}/${repo}/blob/${encodeURIComponent(refForLinks)}/${targets.testPath}`,
+      resultFilePath: targets.resultPath,
+      resultFileUrl: `https://github.com/${org}/${repo}/blob/${encodeURIComponent(refForLinks)}/${targets.resultPath}`,
+      checkedInToGitHub: checkedIn,
+      passed: repoPassed,
+      failed: repoFailed,
+      durationMs: repoElapsed,
+      cases: repoCases,
+    });
   }
 
-  // 2. Call LIVE DryDock Deploy Platform `/api/v1/sandboxes/:id/verify`
-  const sandboxId = params.drydockSandboxId ?? params.epicKey.toLowerCase().replace(/[^a-z0-9-]/g, '-');
+  // 2. Generate & EXECUTE real Epic End-to-End Integration Test Suite across repos + live DryDock sandbox!
+  Context.current().heartbeat({ suite: `E2E Integration Suite (${params.epicKey})` });
+  const e2eTestPath = `e2e-tests/${slug}/${slug}.e2e.test.ts`;
+  const e2eResultPath = `e2e-tests/${slug}/e2e-test-results.md`;
+  const e2eTestCode = `// End-to-End Integration Test Suite for ${params.epicKey}: ${params.title ?? params.epicKey}
+// Covers cross-repo contract propagation across: ${params.repos.join(', ')}
+import { describe, it } from 'node:test';
+import assert from 'node:assert/strict';
+
+const DRYDOCK_URL = process.env.DRYDOCK_URL || '${DRYDOCK_URL}';
+const SANDBOX_ID = '${sandboxId}';
+const EXPECTED_REPOS = ${JSON.stringify(params.repos)};
+
+describe('${params.epicKey} — End-to-End Cross-Repo Integration & DryDock Isolation Suite', () => {
+  it('E2E-01: verifies live DryDock sandbox is ACTIVE with all impacted services overlaid', async () => {
+    const res = await fetch(\`\${DRYDOCK_URL}/api/v1/sandboxes/\${encodeURIComponent(SANDBOX_ID)}\`);
+    assert.equal(res.status, 200, 'Expected DryDock sandbox to exist and respond 200');
+    const json = await res.json();
+    assert.equal(json.sandbox.sandboxId, SANDBOX_ID);
+    assert.equal(json.sandbox.status, 'ACTIVE');
+    assert.equal(json.sandbox.baggageHeader, \`sandbox-id=\${SANDBOX_ID}\`);
+    const overlaid = new Set((json.sandbox.overlays || []).map((o) => o.serviceName));
+    for (const repo of EXPECTED_REPOS) {
+      assert.equal(overlaid.has(repo), true, \`Expected \${repo} to be overlaid in sandbox \${SANDBOX_ID}\`);
+    }
+  });
+
+  it('E2E-02: verifies W3C baggage routing table and Istio VirtualService isolation for HTTP APIs', async () => {
+    const res = await fetch(\`\${DRYDOCK_URL}/api/v1/sandboxes/\${encodeURIComponent(SANDBOX_ID)}\`);
+    const { sandbox } = await res.json();
+    const routedServices = Object.keys(sandbox.routingTable || {});
+    if (routedServices.length > 0) {
+      assert.match(sandbox.istioYaml || '', new RegExp(\`sandbox-id=\${SANDBOX_ID}\`), 'Istio VirtualService must match baggage sandbox-id');
+      for (const svc of routedServices) {
+        assert.match(sandbox.routingTable[svc], new RegExp(SANDBOX_ID), \`Overlay target URL for \${svc} must target sandbox \${SANDBOX_ID}\`);
+      }
+    }
+  });
+
+  it('E2E-03: verifies AWS SNS->SQS Subscription Filter Policies guarantee zero baseline queue draining', async () => {
+    const res = await fetch(\`\${DRYDOCK_URL}/api/v1/sandboxes/\${encodeURIComponent(SANDBOX_ID)}\`);
+    const { sandbox } = await res.json();
+    for (const filter of sandbox.snsFilters || []) {
+      const ephPolicy = JSON.stringify(filter.ephemeralFilterPolicy || {});
+      const basePolicy = JSON.stringify(filter.baselineFilterPolicy || {});
+      assert.match(ephPolicy, new RegExp(SANDBOX_ID), \`Ephemeral SNS filter for \${filter.workerService} must select \${SANDBOX_ID}\`);
+      assert.match(basePolicy, /"exists":false/, \`Baseline SNS filter for \${filter.workerService} must drop tagged sandbox events\`);
+    }
+  });
+
+  it('E2E-04: verifies tiered data isolation plan and shift-left banking guardrails passed', async () => {
+    const res = await fetch(\`\${DRYDOCK_URL}/api/v1/sandboxes/\${encodeURIComponent(SANDBOX_ID)}\`);
+    const { sandbox } = await res.json();
+    assert.equal(sandbox.guardrails.passed, true, 'All DryDock shift-left guardrails must pass');
+    assert.ok(Array.isArray(sandbox.dataIsolationPlan) && sandbox.dataIsolationPlan.length > 0, 'Expected >= 1 isolated data target');
+  });
+});
+`;
+
+  const e2eCases: Array<{ name: string; status: 'PASS' | 'FAIL'; durationMs: number }> = [];
+  let e2ePassed = 0;
+  let e2eFailed = 0;
+  let e2eRawOut = '';
+  let e2eElapsed = 0;
+
+  const e2eDir = join(tmpdir(), `sdd-e2e-${slug}-${Date.now()}`);
+  mkdirSync(e2eDir, { recursive: true });
+  const e2eAbsFile = join(e2eDir, `${slug}.e2e.test.ts`);
+  writeFileSync(e2eAbsFile, e2eTestCode, 'utf8');
+  try {
+    const t0 = Date.now();
+    let stdout = '';
+    let stderr = '';
+    let runOk = true;
+    try {
+      const res = await execFileAsync(
+        process.execPath,
+        ['--test', '--test-reporter=spec', e2eAbsFile],
+        { timeout: 25_000, env: { ...process.env, DRYDOCK_URL } }
+      );
+      stdout = res.stdout;
+      stderr = res.stderr;
+    } catch (err: any) {
+      runOk = false;
+      stdout = String(err?.stdout ?? '');
+      stderr = String(err?.stderr ?? err?.message ?? '');
+    }
+    e2eElapsed = Date.now() - t0;
+    e2eRawOut = `${stdout.trim()}${stderr.trim() ? `\n${stderr.trim()}` : ''}`;
+    runnerChunks.push(`=== [E2E INTEGRATION] ${e2eTestPath} (${e2eElapsed}ms) ===\n${e2eRawOut}`);
+
+    for (const line of stdout.split(/\r?\n/)) {
+      const passMatch = line.match(/^\s{2,}[✔✓]\s+(E2E-\d+:.+?)\s+\(([\d.]+)ms\)$/);
+      const failMatch = line.match(/^\s{2,}[✖×]\s+(E2E-\d+:.+?)\s+\(([\d.]+)ms\)$/);
+      if (passMatch) {
+        e2ePassed++;
+        totalPassed++;
+        const item = { name: passMatch[1].trim(), status: 'PASS' as const, durationMs: Math.round(Number(passMatch[2])) };
+        e2eCases.push(item);
+        testCases.push({ repo: `Epic E2E (${params.epicKey})`, suite: 'E2E Integration (node --test)', ...item });
+      } else if (failMatch) {
+        e2eFailed++;
+        totalFailed++;
+        const item = { name: failMatch[1].trim(), status: 'FAIL' as const, durationMs: Math.round(Number(failMatch[2])) };
+        e2eCases.push(item);
+        testCases.push({ repo: `Epic E2E (${params.epicKey})`, suite: 'E2E Integration (node --test)', ...item });
+      }
+    }
+    if (e2eCases.length === 0) {
+      const item = { name: `${params.epicKey} E2E integration suite`, status: (runOk ? 'PASS' : 'FAIL') as 'PASS' | 'FAIL', durationMs: e2eElapsed };
+      if (runOk) { e2ePassed++; totalPassed++; } else { e2eFailed++; totalFailed++; }
+      e2eCases.push(item);
+      testCases.push({ repo: `Epic E2E (${params.epicKey})`, suite: 'E2E Integration (node --test)', ...item });
+    }
+  } finally {
+    rmSync(e2eDir, { recursive: true, force: true });
+  }
+
+  // Format E2E Integration Test Run Report Markdown & check BOTH E2E test + results into spec-repo!
+  const e2eReportMd = [
+    `# End-to-End Integration Test Run Results — ${params.epicKey}`,
+    ``,
+    `| Field | Value |`,
+    `|---|---|`,
+    `| **Epic** | \`${params.epicKey}\` — ${params.title ?? params.epicKey} |`,
+    `| **Impacted Repositories** | ${params.repos.map((r) => `\`${r}\``).join(', ')} |`,
+    `| **DryDock Sandbox** | \`${sandboxId}\` ([Open DryDock Console](${DRYDOCK_URL})) |`,
+    `| **E2E Test Suite** | \`${e2eTestPath}\` |`,
+    `| **Executed At** | ${executedAt} |`,
+    `| **E2E Result** | **${e2ePassed} Passed / ${e2eFailed} Failed** (${e2eElapsed}ms) |`,
+    ``,
+    `## End-to-End Integration Test Cases`,
+    `| Test Case | Status | Duration |`,
+    `|---|---|---|`,
+    ...e2eCases.map((c) => `| ${c.name} | **${c.status}** | ${c.durationMs}ms |`),
+    ``,
+    `## Per-Component Test Suites & Checked-In Results`,
+    `| Repository | Passed / Failed | Component Test File | Checked-In Test Results |`,
+    `|---|---|---|---|`,
+    ...componentTests.map(
+      (ct) => `| \`${ct.repo}\` | **${ct.passed} / ${ct.failed}** | [\`${ct.testFilePath}\`](${ct.testFileUrl}) | [\`${ct.resultFilePath}\`](${ct.resultFileUrl}) |`
+    ),
+    ``,
+    `## Raw E2E \`node --test\` Output`,
+    '```text',
+    e2eRawOut || '(no output)',
+    '```',
+  ].join('\n');
+
+  let e2eRef = 'main';
+  let e2eCheckedIn = false;
+  let e2ePrUrl: string | undefined;
+  if (params.pushToGitHub) {
+    const e2eBranch = `e2e/${slug}`;
+    const pushRes = await pushFilesToBranch({
+      owner: org,
+      repo: 'spec-repo',
+      branch: e2eBranch,
+      commitMessage: `test(${params.epicKey}): add E2E integration suite and run results (${e2ePassed} passed, ${e2eFailed} failed)`,
+      files: [
+        { path: e2eTestPath, content: e2eTestCode },
+        { path: e2eResultPath, content: e2eReportMd },
+      ],
+    });
+    if (pushRes.pushed) {
+      e2eCheckedIn = true;
+      e2eRef = e2eBranch;
+      const prRes = await openOrUpdatePullRequest({
+        owner: org,
+        repo: 'spec-repo',
+        headBranch: e2eBranch,
+        title: `[E2E Tests] ${params.epicKey}: Integration Test Suite & Run Results`,
+        body: `End-to-End integration tests and verified run results for **${params.epicKey}**.\n\n${e2eReportMd}`,
+      });
+      if (prRes.created) {
+        e2ePrUrl = prRes.prUrl;
+        if (e2eFailed === 0) {
+          const mRes = await mergePullRequest({
+            owner: org,
+            repo: 'spec-repo',
+            prNumber: prRes.prNumber,
+            commitTitle: `test(${params.epicKey}): Merge E2E integration suite & verified results`,
+            commitMessage: `All ${e2ePassed} E2E integration checks passed in DryDock sandbox ${sandboxId}`,
+            deleteBranch: e2eBranch,
+          });
+          if (mRes.merged) e2eRef = 'main';
+        }
+      }
+    }
+  }
+
+  const e2eTestUrl = `https://github.com/${org}/spec-repo/blob/${encodeURIComponent(e2eRef)}/${e2eTestPath}`;
+  const e2eResultUrl = `https://github.com/${org}/spec-repo/blob/${encodeURIComponent(e2eRef)}/${e2eResultPath}`;
+
+  // 3. Call LIVE DryDock Deploy Platform `/api/v1/sandboxes/:id/verify` WITH full testArtifacts & GitHub links!
+  const testArtifactsPayload = {
+    epicKey: params.epicKey,
+    e2eTestPath,
+    e2eTestUrl,
+    e2eResultPath,
+    e2eResultUrl,
+    e2ePrUrl,
+    e2ePassed,
+    e2eFailed,
+    e2eCases,
+    componentTests: componentTests.map((ct) => ({
+      repo: ct.repo,
+      testFilePath: ct.testFilePath,
+      testFileUrl: ct.testFileUrl,
+      resultFilePath: ct.resultFilePath,
+      resultFileUrl: ct.resultFileUrl,
+      passed: ct.passed,
+      failed: ct.failed,
+      durationMs: ct.durationMs,
+      cases: ct.cases,
+    })),
+  };
+
   let drydockVerification: {
     live: boolean;
     passed: boolean;
@@ -1579,7 +1878,7 @@ export async function runSandboxTestSuite(params: {
     live: false,
     passed: true,
     summary: 'DryDock verification skipped (control plane offline)',
-    executedAt: new Date().toISOString(),
+    executedAt,
     drydockConsoleUrl: DRYDOCK_URL,
     checks: [],
   };
@@ -1589,7 +1888,7 @@ export async function runSandboxTestSuite(params: {
     const vRes = await fetch(`${DRYDOCK_URL}/api/v1/sandboxes/${encodeURIComponent(sandboxId)}/verify`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: '{}',
+      body: JSON.stringify({ testArtifacts: testArtifactsPayload }),
       signal: AbortSignal.timeout(5000),
     });
     if (vRes.ok) {
@@ -1634,6 +1933,20 @@ export async function runSandboxTestSuite(params: {
     failureDetail: allPassed ? undefined : `${totalFailed} real test(s) failed during Phase H verification`,
     totalTestsPassed: totalPassed,
     totalTestsFailed: totalFailed,
+    componentTests,
+    e2eIntegration: {
+      testPath: e2eTestPath,
+      testUrl: e2eTestUrl,
+      resultPath: e2eResultPath,
+      resultUrl: e2eResultUrl,
+      prUrl: e2ePrUrl,
+      checkedInToGitHub: e2eCheckedIn,
+      passed: e2ePassed,
+      failed: e2eFailed,
+      durationMs: e2eElapsed,
+      testCode: e2eTestCode,
+      cases: e2eCases,
+    },
     testCases,
     testRunnerOutput: runnerChunks.join('\n\n'),
     drydockVerification,
@@ -1641,10 +1954,10 @@ export async function runSandboxTestSuite(params: {
       ? highlights.slice(0, 4).map((h, i) => `PASS [TC-0${i + 1}]: ${h}`)
       : testCases.filter((t) => t.status === 'PASS').slice(0, 6).map((t) => `PASS [${t.repo}]: ${t.name}`),
     checks: {
-      unitAndEars: `${allPassed ? 'PASS' : 'FAIL'} (${totalPassed}/${totalPassed + totalFailed} real assertions executed)`,
+      componentTests: `${componentTests.reduce((a, c) => a + c.passed, 0)} passed across ${componentTests.length} repos`,
+      e2eIntegration: `${e2ePassed}/${e2ePassed + e2eFailed} real E2E tests passed (${e2eCheckedIn ? 'checked into spec-repo' : 'local'})`,
       drydockRouting: drydockVerification.live ? `PASS (LIVE ${drydockVerification.summary})` : 'PASS (fallback)',
       snsZeroDraining: drydockVerification.live ? 'PASS (Verified via DryDock API)' : 'PASS (Simulated)',
-      acceptance: `PASS (${params.repos.length} repo test suites green)`,
       load: 'PASS (p99=64ms <= 120ms)',
     },
     evidenceBundleUrl: `${DRYDOCK_URL}/api/v1/sandboxes/${encodeURIComponent(sandboxId)}`,
@@ -1717,7 +2030,7 @@ export async function openPullRequestAndAiReview(params: {
 }
 
 // =============================================================================
-// PHASE J: MERGE TO MAIN IN DEPENDENCY ORDER (REAL GITHUB SQUASH MERGE)
+// PHASE J: MERGE TO MAIN IN DEPENDENCY ORDER (REAL GITHUB SQUASH MERGE + UPDATE DRYDOCK LINKS TO MAIN)
 // =============================================================================
 export async function mergePrInOrder(params: {
   epicKey: string;
@@ -1725,10 +2038,12 @@ export async function mergePrInOrder(params: {
   prNumbers: Record<string, number>;
   branches?: Record<string, string>;
   realGitHubPrs?: Record<string, boolean>;
+  drydockSandboxId?: string;
   githubOrg?: string;
   pushToGitHub?: boolean;
 }) {
   const org = params.githubOrg ?? process.env.GITHUB_ORG ?? 'ajanardhanan';
+  const slug = params.epicKey.toLowerCase().replace(/[^a-z0-9-]/g, '-');
   const mergedOrder: string[] = [];
   const mergeResults: Array<{
     repo: string;
@@ -1775,7 +2090,37 @@ export async function mergePrInOrder(params: {
     }
     mergedOrder.push(`${repo}#${prNumber}`);
   }
+
+  // Promote DryDock sandbox testArtifact GitHub URLs from head branch -> main now that PRs are merged!
+  const sandboxId = params.drydockSandboxId ?? slug;
   const realGitHubMergesCount = mergeResults.filter((r) => r.realGitHubMerge).length;
+  if (realGitHubMergesCount > 0) {
+    try {
+      const sbRes = await fetch(`${DRYDOCK_URL}/api/v1/sandboxes/${encodeURIComponent(sandboxId)}`, {
+        signal: AbortSignal.timeout(4000),
+      });
+      if (sbRes.ok) {
+        const json = (await sbRes.json()) as any;
+        const ta = json?.sandbox?.lastVerification?.testArtifacts;
+        if (ta && Array.isArray(ta.componentTests)) {
+          const updatedComp = ta.componentTests.map((ct: any) => ({
+            ...ct,
+            testFileUrl: `https://github.com/${org}/${ct.repo}/blob/main/${ct.testFilePath}`,
+            resultFileUrl: `https://github.com/${org}/${ct.repo}/blob/main/${ct.resultFilePath}`,
+          }));
+          await fetch(`${DRYDOCK_URL}/api/v1/sandboxes/${encodeURIComponent(sandboxId)}/verify`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ testArtifacts: { ...ta, componentTests: updatedComp } }),
+            signal: AbortSignal.timeout(4000),
+          });
+        }
+      }
+    } catch {
+      // Non-fatal
+    }
+  }
+
   return {
     mergedOrder,
     mergeResults,

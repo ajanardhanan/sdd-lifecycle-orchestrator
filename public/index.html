@@ -1399,22 +1399,50 @@
           </div>
         `;
       }
-      // Phase H: Real Test Case Table + Live DryDock Isolation Verification
+      // Phase H: Real Component Tests + E2E Integration Tests + Checked-In GitHub Results + DryDock Verification
       if (Array.isArray(art.testCases) && art.testCases.length) {
         const ddVer = art.drydockVerification;
+        const e2e = art.e2eIntegration;
+        const comps = Array.isArray(art.componentTests) ? art.componentTests : [];
+        const linksHtml = [
+          e2e && e2e.checkedInToGitHub && e2e.testUrl ? `<a href="${e2e.testUrl}" target="_blank" rel="noopener" class="btn" style="block-size:26px;font-size:12px;">E2E Test Suite &#8599;</a>` : '',
+          e2e && e2e.checkedInToGitHub && e2e.resultUrl ? `<a href="${e2e.resultUrl}" target="_blank" rel="noopener" class="btn" style="block-size:26px;font-size:12px;">E2E Run Results &#8599;</a>` : '',
+          ddVer && ddVer.drydockConsoleUrl ? `<a href="${ddVer.drydockConsoleUrl}" target="_blank" rel="noopener" class="btn" style="block-size:26px;font-size:12px;">Open DryDock Console &#8599;</a>` : '',
+        ].filter(Boolean).join('');
+
+        const compLinksHtml = comps.length
+          ? `<div style="padding:10px 12px;border-inline:1px solid var(--border);background:var(--bg-subtle);display:grid;gap:6px;">
+              <div style="font-size:12px;font-weight:600;color:var(--ink);">Checked-In Component Tests &amp; Results (${comps.length} repos)</div>
+              ${comps.map((ct) => `
+                <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:8px;padding:6px 10px;background:var(--bg-canvas);border:1px solid var(--border-muted);border-radius:var(--radius);font-size:12px;">
+                  <div>
+                    <span class="mono" style="font-weight:600;">${ct.repo}</span>
+                    <span class="status-tag ${ct.failed === 0 ? 'tag-ok' : 'tag-warn'}" style="margin-left:6px;">${ct.passed} Passed &middot; ${ct.failed} Failed</span>
+                    <span class="mono" style="color:var(--ink-secondary);margin-left:6px;">${ct.testFilePath}</span>
+                  </div>
+                  <div style="display:flex;gap:8px;">
+                    ${ct.checkedInToGitHub ? `<a href="${ct.testFileUrl}" target="_blank" rel="noopener">Component Test &#8599;</a><a href="${ct.resultFileUrl}" target="_blank" rel="noopener">Test Results &#8599;</a>` : '<span style="color:var(--ink-secondary);">Simulated (pushToGitHub off)</span>'}
+                  </div>
+                </div>
+              `).join('')}
+            </div>`
+          : '';
+
         customHtmlPrefix += `
           <div style="margin-block-end:12px;">
             <div class="spec-card-head">
               <div style="display:flex;flex-wrap:wrap;align-items:center;gap:8px;">
-                <strong>Real Test Execution &amp; DryDock Isolation Report (${art.evidenceId || ''})</strong>
+                <strong>Component &amp; E2E Integration Test Report (${art.evidenceId || ''})</strong>
                 <span class="status-tag ${art.totalTestsFailed === 0 ? 'tag-ok' : 'tag-warn'}">${art.totalTestsPassed || 0} Passed &middot; ${art.totalTestsFailed || 0} Failed</span>
+                ${e2e ? `<span class="status-tag ${e2e.failed === 0 ? 'tag-ok' : 'tag-warn'}">E2E: ${e2e.passed}/${e2e.passed + e2e.failed}</span>` : ''}
                 ${ddVer && ddVer.live ? `<span class="status-tag tag-ok">DryDock LIVE Verified &#10003;</span>` : ''}
               </div>
-              ${ddVer && ddVer.drydockConsoleUrl ? `<a href="${ddVer.drydockConsoleUrl}" target="_blank" rel="noopener" style="font-size:12px;">Open DryDock Console &#8599;</a>` : ''}
+              <div style="display:flex;flex-wrap:wrap;gap:6px;">${linksHtml}</div>
             </div>
+            ${compLinksHtml}
             <div class="table-scroll" style="border-radius:0 0 var(--radius) var(--radius);border-block-start:none;">
               <table class="data-table">
-                <thead><tr><th>Repo / Target</th><th style="inline-size:165px;">Suite</th><th>Test Case / Assertion</th><th style="inline-size:78px;">Result</th><th style="inline-size:72px;">Time</th></tr></thead>
+                <thead><tr><th>Repo / Target</th><th style="inline-size:185px;">Suite</th><th>Test Case / Assertion</th><th style="inline-size:78px;">Result</th><th style="inline-size:72px;">Time</th></tr></thead>
                 <tbody>
                   ${art.testCases.map((tc) => `
                     <tr>
@@ -1431,9 +1459,17 @@
           </div>
         `;
       }
+      if (art.e2eIntegration && typeof art.e2eIntegration.testCode === 'string') {
+        blocks.push({
+          label: `End-to-End Integration Test Suite (${art.e2eIntegration.testPath}${art.e2eIntegration.checkedInToGitHub ? ' · Checked into spec-repo' : ''})`,
+          text: art.e2eIntegration.testCode,
+          url: art.e2eIntegration.checkedInToGitHub ? art.e2eIntegration.testUrl : null,
+          urlLabel: 'Open E2E Test on GitHub',
+        });
+      }
       if (typeof art.testRunnerOutput === 'string' && art.testRunnerOutput.trim()) {
         blocks.push({
-          label: `Real Test Runner Console Output (node --test + DryDock /verify)`,
+          label: `Real Test Runner Console Output (Component + E2E Integration + DryDock /verify)`,
           text: art.testRunnerOutput,
           url: art.drydockVerification?.drydockConsoleUrl || null,
           urlLabel: 'Open DryDock Console',
