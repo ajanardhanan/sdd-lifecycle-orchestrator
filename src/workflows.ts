@@ -589,14 +589,16 @@ export async function EpicLifecycleWorkflow(initialInput: EpicIntakeInput): Prom
   let fixContext: string | undefined;
   let branches: Record<string, string> = {};
   let generatedCodeByRepo: Record<string, string> = {};
+  let generatedTestsByRepo: Record<string, string> = {};
   let latestEvidenceId = '';
   let latestPrNumbers: Record<string, number> = {};
   let prRound = 0;
 
   while (true) {
-    startPhase('E', `${input.agent} generating code across ${targetRepos.length} repos in dependency order`);
+    startPhase('E', `${input.agent} generating code & EARS test suites across ${targetRepos.length} repos in dependency order`);
     branches = {};
     generatedCodeByRepo = {};
+    generatedTestsByRepo = {};
     const codeArtifacts: Record<string, unknown> = {};
     for (const repo of targetRepos) {
       const gen = await acts.generateCodeForRepo({
@@ -613,33 +615,37 @@ export async function EpicLifecycleWorkflow(initialInput: EpicIntakeInput): Prom
       });
       branches[repo] = gen.branch;
       generatedCodeByRepo[repo] = gen.generatedCode;
+      generatedTestsByRepo[repo] = gen.generatedTests;
       codeArtifacts[repo] = gen;
       state.agentBackend = gen.agentBackend;
-      log('E', `${input.agent} (${gen.agentBackend})`, 'ACTIVITY', `Implemented ${repo} on ${gen.branch} (${gen.commitSha})${gen.pushedToGitHub ? ' [pushed to GitHub]' : ''}`);
+      log('E', `${input.agent} (${gen.agentBackend})`, 'ACTIVITY', `Implemented ${repo} + ${gen.testCaseCount} EARS tests on ${gen.branch} (${gen.commitSha})${gen.pushedToGitHub ? ' [pushed to GitHub]' : ''}`);
     }
     const coverage = await acts.specCoverageCheck({ epicKey: input.epicKey, repos: targetRepos });
-    completePhase('E', `100% EARS spec coverage across ${targetRepos.length} branches`, { coverage, repos: codeArtifacts });
+    completePhase('E', `100% EARS spec coverage + ${targetRepos.length * 4} generated tests across ${targetRepos.length} branches`, { coverage, repos: codeArtifacts });
     fixContext = undefined;
 
     state.buildAttempt += 1;
-    startPhase('F', `Building images & running Checkmarx SCA + Wiz IaC (attempt #${state.buildAttempt})`);
+    startPhase('F', `Running real TypeScript (tsc --strict) build across ${targetRepos.length} repos (attempt #${state.buildAttempt})`);
     const build = await acts.triggerBuildAndAwaitImages({
       epicKey: input.epicKey,
       repos: targetRepos,
       attempt: state.buildAttempt,
+      generatedCodeByRepo,
+      generatedTestsByRepo,
       simulateFailureOnce: input.simulateBuildFailureOnce,
     });
 
     if (!build.ok) {
       state.phases.F.status = 'LOOPED';
+      state.phases.F.artifacts = build as unknown as Record<string, unknown>;
       fixContext = build.failureLogs;
-      log('F', 'Codefresh', 'LOOP', `Build failed (${build.failureLogs}) -> looping back to Phase E for ${input.agent} self-fix`);
+      log('F', 'TypeScript Build', 'LOOP', `Build failed (${build.failureLogs}) -> looping back to Phase E for ${input.agent} self-fix`);
       continue;
     }
-    log('F', 'Codefresh', 'ACTIVITY', `Immutable ECR digests built (${build.checkmarxSca}, ${build.wizIacScan})`);
-    completePhase('F', `${targetRepos.length} ECR digests built & scanned`, build as unknown as Record<string, unknown>);
+    log('F', 'TypeScript Build', 'ACTIVITY', `Real tsc --strict PASSED for ${targetRepos.length} repos (${build.totalDurationMs}ms) · ${build.checkmarxSca}`);
+    completePhase('F', `Real tsc build PASSED across ${targetRepos.length} repos (${build.totalDurationMs}ms)`, build as unknown as Record<string, unknown>);
 
-    startPhase('G', `Deploying bundle to ${sandbox.namespace} via DryDock + Argo CD`);
+    startPhase('G', `Applying live DryDock routing, SNS filters & data plan to ${sandbox.namespace}`);
     const deploy = await acts.planAndDeploySandbox({
       epicKey: input.epicKey,
       namespace: sandbox.namespace,
@@ -651,28 +657,32 @@ export async function EpicLifecycleWorkflow(initialInput: EpicIntakeInput): Prom
     completePhase('G', `Deployed & healthy in ${sandbox.namespace}${deploy.drydockLive ? ' (DryDock LIVE YAML + SNS Filters)' : ''}`, deploy);
 
     state.testAttempt += 1;
-    startPhase('H', `Running smoke, EARS derived, contract, MCP acceptance & k6 load tests (attempt #${state.testAttempt})`);
+    startPhase('H', `Executing real node --test suites + live DryDock isolation verification (attempt #${state.testAttempt})`);
     const testRun = await acts.runSandboxTestSuite({
       epicKey: input.epicKey,
       namespace: sandbox.namespace,
+      drydockSandboxId: sandbox.drydockSandboxId,
       repos: targetRepos,
       attempt: state.testAttempt,
       epicDocument: input.epicDocument,
+      generatedCodeByRepo,
+      generatedTestsByRepo,
       simulateFailureOnce: input.simulateTestFailureOnce,
     });
     latestEvidenceId = testRun.evidenceId;
 
     if (!testRun.ok) {
       state.phases.H.status = 'LOOPED';
+      state.phases.H.artifacts = testRun as unknown as Record<string, unknown>;
       fixContext = `${testRun.classification}: ${testRun.failureDetail}`;
-      log('H', 'DryDock Verify', 'LOOP', `Tests failed [${testRun.classification}] -> looping back to Phase E`);
+      log('H', 'Real Test Runner', 'LOOP', `Tests failed [${testRun.classification}] -> looping back to Phase E`);
       continue;
     }
-    log('H', 'DryDock Verify', 'ACTIVITY', `All 5 test suites GREEN (${testRun.evidenceId})`);
+    log('H', 'Real Test Runner + DryDock', 'ACTIVITY', `Executed ${testRun.totalTestsPassed} real assertions — ALL GREEN (${testRun.evidenceId})`);
     state.phases.H.artifacts = testRun as unknown as Record<string, unknown>;
 
     qaDecision = undefined;
-    waitGate('H', 'G3', `All sandbox tests green (${testRun.evidenceId}). Confirm QA sign-off to open PRs.`);
+    waitGate('H', 'G3', `${testRun.totalTestsPassed} real tests & DryDock isolation checks GREEN (${testRun.evidenceId}). Confirm QA sign-off to open PRs.`);
 
     if (input.autoApproveGates) {
       await sleep('1 second');

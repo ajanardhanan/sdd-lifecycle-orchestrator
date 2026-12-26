@@ -1319,13 +1319,117 @@
           }
           if (val && typeof val.generatedCode === 'string') {
             blocks.push({
-              label: `${repoName} — Generated Code (${val.branch}${val.pushedToGitHub ? ' · Pushed to GitHub' : ''})`,
+              label: `${repoName} — Implementation Code (${val.codePath || val.branch}${val.pushedToGitHub ? ' · Pushed to GitHub' : ''})`,
               text: val.generatedCode,
               url: val.branchUrl || null,
               urlLabel: 'Open Branch on GitHub',
             });
           }
+          if (val && typeof val.generatedTests === 'string') {
+            blocks.push({
+              label: `${repoName} — Generated EARS Test Suite (${val.testPath || 'tests/'} · ${val.testCaseCount || 4} test cases)`,
+              text: val.generatedTests,
+              url: val.branchUrl || null,
+              urlLabel: 'Open Branch on GitHub',
+            });
+          }
         }
+      }
+      // Phase D: DryDock Live Provisioning Summary
+      let customHtmlPrefix = '';
+      if (p.key === 'D' && art.drydockSandboxId) {
+        const routes = art.routingTable && typeof art.routingTable === 'object' ? Object.entries(art.routingTable) : [];
+        customHtmlPrefix += `
+          <div style="margin-block-end:12px;">
+            <div class="spec-card-head">
+              <div style="display:flex;flex-wrap:wrap;align-items:center;gap:8px;">
+                <strong>DryDock Sandbox Provisioning (${art.drydockSandboxId})</strong>
+                <span class="status-tag ${art.registeredWithDryDock ? 'tag-ok' : 'tag-muted'}">${art.registeredWithDryDock ? 'DryDock LIVE' : 'Fallback'}</span>
+                <span class="status-tag tag-muted">$${Number(art.estimatedHourlyCostUsd || 0).toFixed(3)}/hr</span>
+              </div>
+              ${art.drydockUrl ? `<a href="${art.drydockUrl}" target="_blank" rel="noopener" style="font-size:12px;">Open DryDock Console &#8599;</a>` : ''}
+            </div>
+            <div style="border:1px solid var(--border);border-radius:0 0 var(--radius) var(--radius);padding:12px;background:var(--bg-canvas);font-size:12.5px;">
+              <div style="display:flex;flex-wrap:wrap;gap:14px;margin-block-end:8px;">
+                <span><strong>Namespace:</strong> <span class="mono">${art.namespace}</span></span>
+                <span><strong>Baggage Header:</strong> <span class="mono">${art.baggageHeader}</span></span>
+                <span><strong>SNS Filters:</strong> ${art.snsFilterCount ?? 0}</span>
+                <span><strong>Data Isolation Targets:</strong> ${art.dataIsolationActionsCount ?? 0}</span>
+              </div>
+              ${routes.length ? `<table class="data-table"><thead><tr><th>Overlaid HTTP Service</th><th>DryDock Ephemeral Target URL</th></tr></thead><tbody>${routes.map(([svc, target]) => `<tr><td class="mono" style="font-weight:600;">${svc}</td><td class="mono">${target}</td></tr>`).join('')}</tbody></table>` : ''}
+            </div>
+          </div>
+        `;
+      }
+      // Phase F: Real TypeScript Build Report Table
+      if (Array.isArray(art.buildLogs) && art.buildLogs.length) {
+        customHtmlPrefix += `
+          <div style="margin-block-end:12px;">
+            <div class="spec-card-head">
+              <div style="display:flex;flex-wrap:wrap;align-items:center;gap:8px;">
+                <strong>Real Build Execution Report (tsc --strict)</strong>
+                <span class="status-tag ${art.ok ? 'tag-ok' : 'tag-warn'}">${art.ok ? 'BUILD PASSED' : 'BUILD FAILED (Loop -> E)'}</span>
+                <span class="status-tag tag-muted">${art.totalDurationMs || 0} ms</span>
+              </div>
+            </div>
+            <div style="border:1px solid var(--border);border-radius:0 0 var(--radius) var(--radius);overflow:hidden;">
+              <table class="data-table" style="border:none;border-radius:0;">
+                <thead><tr><th>Repository</th><th style="inline-size:90px;">Status</th><th style="inline-size:70px;">Exit</th><th style="inline-size:80px;">Time</th><th>Compiler Output</th></tr></thead>
+                <tbody>
+                  ${art.buildLogs.map((b) => `
+                    <tr>
+                      <td class="mono" style="font-weight:600;">${b.repo}</td>
+                      <td><span class="status-tag ${b.ok ? 'tag-ok' : 'tag-warn'}">${b.ok ? 'PASS' : 'FAIL'}</span></td>
+                      <td class="mono">${b.exitCode}</td>
+                      <td class="mono">${b.durationMs}ms</td>
+                      <td class="mono" style="font-size:11.5px;white-space:pre-wrap;">${String(b.output || '').replace(/</g, '&lt;')}</td>
+                    </tr>
+                  `).join('')}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        `;
+      }
+      // Phase H: Real Test Case Table + Live DryDock Isolation Verification
+      if (Array.isArray(art.testCases) && art.testCases.length) {
+        const ddVer = art.drydockVerification;
+        customHtmlPrefix += `
+          <div style="margin-block-end:12px;">
+            <div class="spec-card-head">
+              <div style="display:flex;flex-wrap:wrap;align-items:center;gap:8px;">
+                <strong>Real Test Execution &amp; DryDock Isolation Report (${art.evidenceId || ''})</strong>
+                <span class="status-tag ${art.totalTestsFailed === 0 ? 'tag-ok' : 'tag-warn'}">${art.totalTestsPassed || 0} Passed &middot; ${art.totalTestsFailed || 0} Failed</span>
+                ${ddVer && ddVer.live ? `<span class="status-tag tag-ok">DryDock LIVE Verified &#10003;</span>` : ''}
+              </div>
+              ${ddVer && ddVer.drydockConsoleUrl ? `<a href="${ddVer.drydockConsoleUrl}" target="_blank" rel="noopener" style="font-size:12px;">Open DryDock Console &#8599;</a>` : ''}
+            </div>
+            <div class="table-scroll" style="border-radius:0 0 var(--radius) var(--radius);border-block-start:none;">
+              <table class="data-table">
+                <thead><tr><th>Repo / Target</th><th style="inline-size:165px;">Suite</th><th>Test Case / Assertion</th><th style="inline-size:78px;">Result</th><th style="inline-size:72px;">Time</th></tr></thead>
+                <tbody>
+                  ${art.testCases.map((tc) => `
+                    <tr>
+                      <td class="mono" style="font-weight:600;">${tc.repo}</td>
+                      <td><span class="status-tag tag-muted">${tc.suite || 'test'}</span></td>
+                      <td>${String(tc.name || '').replace(/</g, '&lt;')}</td>
+                      <td><span class="status-tag ${tc.status === 'PASS' ? 'tag-ok' : 'tag-warn'}">${tc.status}</span></td>
+                      <td class="mono">${tc.durationMs ?? 0}ms</td>
+                    </tr>
+                  `).join('')}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        `;
+      }
+      if (typeof art.testRunnerOutput === 'string' && art.testRunnerOutput.trim()) {
+        blocks.push({
+          label: `Real Test Runner Console Output (node --test + DryDock /verify)`,
+          text: art.testRunnerOutput,
+          url: art.drydockVerification?.drydockConsoleUrl || null,
+          urlLabel: 'Open DryDock Console',
+        });
       }
       if (typeof art.istioYaml === 'string' && art.istioYaml.trim()) {
         blocks.push({
@@ -1365,10 +1469,10 @@
       }
 
       const rawDetails = document.getElementById('raw-json-wrap');
-      if (blocks.length) {
+      if (blocks.length || customHtmlPrefix) {
         viewer.hidden = false;
         rawDetails.open = false;
-        viewer.innerHTML = repoPillBarHtml + blocks.map((b) => `
+        viewer.innerHTML = repoPillBarHtml + customHtmlPrefix + blocks.map((b) => `
           <div style="margin-block-end:12px;">
             <div class="spec-card-head">
               <div style="display:flex;flex-wrap:wrap;align-items:center;gap:8px;">
