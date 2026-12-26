@@ -473,6 +473,7 @@ export async function EpicLifecycleWorkflow(initialInput: EpicIntakeInput): Prom
       let repoFeedback: string | undefined;
       while (true) {
         revision++;
+        specDecisions.delete(repo);
         const childId = `${wfId}-repo-${repo}-v${revision}`;
         upsertChildRef({ workflowId: childId, kind: 'RepoWorkflow', repo, status: 'RUNNING' });
         log('C', 'SDD WF Orchestrator', 'CHILD_WORKFLOW', `Started child RepoWorkflow ${childId}`);
@@ -501,7 +502,6 @@ export async function EpicLifecycleWorkflow(initialInput: EpicIntakeInput): Prom
         state.phases.C.artifacts = { repos: { ...specArtifactsByRepo } };
 
         upsertChildRef({ workflowId: childId, kind: 'RepoWorkflow', repo, status: 'WAITING_GATE' });
-        specDecisions.delete(repo);
         waitGate('C', 'G2', `CODEOWNERS spec approval required for: ${Array.from(pendingSpecRepos).join(', ')}`, Array.from(pendingSpecRepos));
 
         let dec: GateDecision;
@@ -710,6 +710,7 @@ export async function EpicLifecycleWorkflow(initialInput: EpicIntakeInput): Prom
 
     await Promise.all(
       targetRepos.map(async (repo) => {
+        prDecisions.delete(repo);
         const childId = `${wfId}-pr-${repo}-r${prRound}`;
         upsertChildRef({ workflowId: childId, kind: 'PrReviewWorkflow', repo, status: 'RUNNING' });
         log('I', 'SDD WF Orchestrator', 'CHILD_WORKFLOW', `Started child PrReviewWorkflow ${childId}`);
@@ -748,7 +749,6 @@ export async function EpicLifecycleWorkflow(initialInput: EpicIntakeInput): Prom
         log('I', `${input.agent} (${prRes.agentBackend})`, 'ACTIVITY', `${prRes.aiReviewSummary}${prRes.realGitHubPr ? ` [GitHub PR: ${prRes.prUrl}]` : ''}`);
 
         upsertChildRef({ workflowId: childId, kind: 'PrReviewWorkflow', repo, status: 'WAITING_GATE' });
-        prDecisions.delete(repo);
         waitGate('I', 'G4', `CODEOWNERS + security review required for PRs: ${Array.from(pendingPrRepos).join(', ')}`, Array.from(pendingPrRepos));
 
         let dec: GateDecision;
