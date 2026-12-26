@@ -20,7 +20,10 @@ export interface AgentExecutionResult {
 }
 
 const BEDROCK_REGION = process.env.AWS_REGION ?? 'us-east-1';
-const BEDROCK_MODEL = process.env.BEDROCK_MODEL_ID ?? 'us.anthropic.claude-sonnet-4-20250514-v1:0';
+const BEDROCK_MODEL = process.env.BEDROCK_MODEL_ID ?? 'us.amazon.nova-pro-v1:0';
+const BEDROCK_FALLBACK_MODELS = [BEDROCK_MODEL, 'us.amazon.nova-pro-v1:0', 'us.anthropic.claude-sonnet-4-6'].filter(
+  (v, i, arr) => Boolean(v) && arr.indexOf(v) === i
+);
 const GCP_PROJECT = process.env.GOOGLE_CLOUD_PROJECT ?? process.env.GCP_PROJECT ?? 'aihealthcare-449603';
 const VERTEX_LOCATION = process.env.VERTEX_LOCATION ?? 'us-central1';
 const VERTEX_MODEL = process.env.VERTEX_MODEL_ID ?? 'gemini-2.5-flash';
@@ -41,26 +44,28 @@ async function tryKiroCli(prompt: string): Promise<AgentExecutionResult | null> 
   return null;
 }
 
-async function tryAwsBedrock(systemPrompt: string, userPrompt: string): Promise<AgentExecutionResult | null> {
+async function tryAwsBedrock(systemPrompt: string, userPrompt: string, maxTokens = 3200): Promise<AgentExecutionResult | null> {
   if (!process.env.AWS_ACCESS_KEY_ID && !process.env.AWS_PROFILE && !process.env.AWS_WEB_IDENTITY_TOKEN_FILE) {
     return null;
   }
-  try {
-    const client = new BedrockRuntimeClient({ region: BEDROCK_REGION });
-    const resp = await client.send(
-      new ConverseCommand({
-        modelId: BEDROCK_MODEL,
-        system: [{ text: systemPrompt }],
-        messages: [{ role: 'user', content: [{ text: userPrompt }] }],
-        inferenceConfig: { maxTokens: 1800, temperature: 0.2 },
-      })
-    );
-    const text = resp.output?.message?.content?.map((c) => ('text' in c ? c.text : '')).join('\n').trim();
-    if (text) {
-      return { backend: 'aws-bedrock', model: BEDROCK_MODEL, text };
+  const client = new BedrockRuntimeClient({ region: BEDROCK_REGION });
+  for (const modelId of BEDROCK_FALLBACK_MODELS) {
+    try {
+      const resp = await client.send(
+        new ConverseCommand({
+          modelId,
+          system: [{ text: systemPrompt }],
+          messages: [{ role: 'user', content: [{ text: userPrompt }] }],
+          inferenceConfig: { maxTokens, temperature: 0.2 },
+        })
+      );
+      const text = resp.output?.message?.content?.map((c) => ('text' in c ? c.text : '')).join('\n').trim();
+      if (text) {
+        return { backend: 'aws-bedrock', model: modelId, text };
+      }
+    } catch (err) {
+      console.warn(`[kiro-agent] Bedrock (${modelId}) failed:`, err instanceof Error ? err.message : String(err));
     }
-  } catch {
-    // Fall through cleanly if Bedrock credentials expired or model unavailable
   }
   return null;
 }
@@ -140,11 +145,12 @@ export async function runKiroAgentTask(params: {
   systemPrompt: string;
   userPrompt: string;
   fallbackText: string;
+  maxTokens?: number;
 }): Promise<AgentExecutionResult> {
   const kiroCli = await tryKiroCli(`${params.systemPrompt}\n\n${params.userPrompt}`);
   if (kiroCli) return kiroCli;
 
-  const bedrock = await tryAwsBedrock(params.systemPrompt, params.userPrompt);
+  const bedrock = await tryAwsBedrock(params.systemPrompt, params.userPrompt, params.maxTokens ?? 2800);
   if (bedrock) return bedrock;
 
   const vertex = await tryVertexAi(params.systemPrompt, params.userPrompt);

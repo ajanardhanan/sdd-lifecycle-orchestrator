@@ -283,6 +283,70 @@ export async function discoverGitHubOrgContext(org = 'ajanardhanan'): Promise<Gi
   return ctx;
 }
 
+const REPO_PRIMARY_FILES: Record<string, { codeFile: string; testFile: string; extraFiles: string[] }> = {
+  'aws-serverless-members-api-sample': {
+    codeFile: 'src/index.ts',
+    testFile: 'tests/service.test.ts',
+    extraFiles: ['package.json'],
+  },
+  'aws-serverless-fines-worker-sample': {
+    codeFile: 'src/index.ts',
+    testFile: 'tests/service.test.ts',
+    extraFiles: ['package.json'],
+  },
+  'aws-serverless-notifications-worker-sample': {
+    codeFile: 'src/index.ts',
+    testFile: 'tests/service.test.ts',
+    extraFiles: ['package.json'],
+  },
+  'aws-serverless-books-api-sample': {
+    codeFile: 'src/books/create/isbn.ts',
+    testFile: 'src/books/tests/epic-spec.test.ts',
+    extraFiles: ['src/books/create/index.ts'],
+  },
+  'aws-serverless-loans-api-sample': {
+    codeFile: 'src/handlers/eligibility.ts',
+    testFile: 'tests/eligibility-epic.test.ts',
+    extraFiles: ['src/handlers/create-loan.ts', 'src/handlers/fine.ts'],
+  },
+};
+
+export interface RepoSourceBundle {
+  codeFile: string;
+  testFile: string;
+  files: Array<{ path: string; content: string }>;
+}
+
+/**
+ * Fetches the REAL existing application source and test files from github.com/<org>/<repo>
+ * so Phase E (Codegen) can read and modify actual repository code instead of writing stubs.
+ */
+export async function fetchRepoSourceBundle(org: string, repo: string, branch = 'main'): Promise<RepoSourceBundle> {
+  const plan = REPO_PRIMARY_FILES[repo] ?? {
+    codeFile: 'src/index.ts',
+    testFile: 'tests/service.test.ts',
+    extraFiles: ['package.json'],
+  };
+
+  const candidates = [plan.codeFile, plan.testFile, ...plan.extraFiles];
+  const fetched = await Promise.all(
+    candidates.map(async (path) => ({
+      path,
+      content: await fetchRawGitHubFile(org, repo, branch, path),
+    }))
+  );
+
+  const files = fetched
+    .filter((f): f is { path: string; content: string } => typeof f.content === 'string' && f.content.length > 0)
+    .map((f) => ({ path: f.path, content: f.content }));
+
+  return {
+    codeFile: plan.codeFile,
+    testFile: plan.testFile,
+    files,
+  };
+}
+
 let cachedToken: string | null | undefined;
 
 export function resolveGitHubToken(): string | null {

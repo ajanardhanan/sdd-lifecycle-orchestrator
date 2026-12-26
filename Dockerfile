@@ -1,6 +1,6 @@
-FROM node:22-bookworm-slim
+FROM node:24-bookworm-slim
 
-RUN apt-get update && apt-get install -y --no-install-recommends curl ca-certificates tar \
+RUN apt-get update && apt-get install -y --no-install-recommends curl ca-certificates tar git \
   && curl -fsSL "https://temporal.download/cli/archive/latest?platform=linux&arch=amd64" -o /tmp/temporal.tar.gz \
   && tar -xzf /tmp/temporal.tar.gz -C /usr/local/bin temporal \
   && chmod +x /usr/local/bin/temporal \

@@ -1317,9 +1317,17 @@
               urlLabel: val.realGitHubPr ? (val.specMerged ? `Spec PR #${val.specPrNumber || ''} (Merged)` : `Open Spec PR #${val.specPrNumber || ''}`) : 'Open Repo on GitHub',
             });
           }
+          if (val && typeof val.unifiedDiff === 'string' && val.unifiedDiff.trim()) {
+            blocks.push({
+              label: `${repoName} — Real Git Diff on ${val.codePath} (${val.agentBackend || st.agent}${val.agentModel ? ` · ${val.agentModel}` : ''}${val.pushedToGitHub ? ' · Pushed' : ''})`,
+              text: val.unifiedDiff,
+              url: val.branchUrl || null,
+              urlLabel: 'Open Branch on GitHub',
+            });
+          }
           if (val && typeof val.generatedCode === 'string') {
             blocks.push({
-              label: `${repoName} — Implementation Code (${val.codePath || val.branch}${val.pushedToGitHub ? ' · Pushed to GitHub' : ''})`,
+              label: `${repoName} — Modified Source File (${val.codePath || val.branch})`,
               text: val.generatedCode,
               url: val.branchUrl || null,
               urlLabel: 'Open Branch on GitHub',
