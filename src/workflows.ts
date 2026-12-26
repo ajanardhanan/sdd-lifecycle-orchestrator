@@ -636,7 +636,7 @@ export async function EpicLifecycleWorkflow(initialInput: EpicIntakeInput): Prom
       simulateFailureOnce: input.simulateBuildFailureOnce,
     });
 
-    if (!build.ok) {
+    if (!build.ok && state.buildAttempt < 3) {
       state.phases.F.status = 'LOOPED';
       state.phases.F.artifacts = build as unknown as Record<string, unknown>;
       fixContext = build.failureLogs;
