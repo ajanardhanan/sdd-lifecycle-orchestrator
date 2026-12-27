@@ -676,7 +676,7 @@ export async function EpicLifecycleWorkflow(initialInput: EpicIntakeInput): Prom
     });
     latestEvidenceId = testRun.evidenceId;
 
-    if (!testRun.ok) {
+    if (!testRun.ok && state.testAttempt < 3) {
       state.phases.H.status = 'LOOPED';
       state.phases.H.artifacts = testRun as unknown as Record<string, unknown>;
       fixContext = `${testRun.classification}: ${testRun.failureDetail}`;

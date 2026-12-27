@@ -303,7 +303,8 @@ export async function draftRfc(params: {
 }) {
   const org = params.githubOrg ?? process.env.GITHUB_ORG ?? 'ajanardhanan';
   const orgCtx = await discoverGitHubOrgContext(org);
-  const rfcId = `RFC-${params.epicKey}-v${params.version}`;
+  const rfcBase = params.epicKey.toUpperCase().startsWith('RFC-') ? params.epicKey : `RFC-${params.epicKey}`;
+  const rfcId = `${rfcBase}-v${params.version}`;
   const impactAnalysis = analyzeImpactedReposFromGitHub(orgCtx, params.title, params.goal, params.epicDocument, params.feedback);
   const discoveredRepos = impactAnalysis.map((i) => i.repo);
   const highlights = extractEpicHighlights(params.epicDocument);
@@ -403,7 +404,8 @@ export async function openRfcReview(params: {
   await sleep(Math.round(STEP_DELAY * 0.4));
   const org = params.githubOrg ?? process.env.GITHUB_ORG ?? 'ajanardhanan';
   const slug = params.epicKey.toLowerCase().replace(/[^a-z0-9-]/g, '-');
-  const filePath = `governance/rfcs/RFC-${params.epicKey}.md`;
+  const rfcBase = params.epicKey.toUpperCase().startsWith('RFC-') ? params.epicKey : `RFC-${params.epicKey}`;
+  const filePath = `governance/rfcs/${rfcBase}.md`;
   const rfcBranch = `rfc/${slug}`;
   let rfcPrNumber = 40 + Math.abs(params.epicKey.split('').reduce((a, c) => a + c.charCodeAt(0), 0) % 500);
   let rfcPrUrl = `https://github.com/${org}/spec-repo/pull/${rfcPrNumber}`;
@@ -992,7 +994,8 @@ export async function generateCodeForRepo(params: {
   const org = params.githubOrg ?? process.env.GITHUB_ORG ?? 'ajanardhanan';
   const slug = params.epicKey.toLowerCase().replace(/[^a-z0-9-]/g, '-');
   const branch = `epic/${slug}-${params.repo}`;
-  const fnSuffix = params.epicKey.replace(/[^A-Za-z0-9]/g, '');
+  const rawSuffix = params.epicKey.replace(/[^A-Za-z0-9]/g, '') || 'Epic';
+  const fnSuffix = /^[0-9]/.test(rawSuffix) ? `Epic${rawSuffix}` : rawSuffix;
   const repoSlug = params.repo.replace(/^aws-serverless-|-sample$/g, '').split('-')[0].toUpperCase();
   const targets = getRepoRealTargets(params.repo, slug);
 
